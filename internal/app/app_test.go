@@ -686,6 +686,62 @@ func TestGenerateReminders(t *testing.T) {
 	if n2 != 0 {
 		t.Fatalf("second generate=%d, want 0 (daily unique)", n2)
 	}
+
+	logs, logTotal, err := svc.ListLogs(ctx, "notify_task", tasks[0].ID, 1, 50)
+	if err != nil || logTotal != 1 || len(logs) != 1 {
+		t.Fatalf("reminder audit logs=%d/%d err=%v, want 1", len(logs), logTotal, err)
+	}
+}
+
+func TestGenerateRemindersReturnsWriteError(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	shelf := &Shelf{Code: "N-09", Capacity: 5, Enabled: true}
+	_, _ = svc.CreateShelf(ctx, shelf, "tester")
+	p := &Parcel{WaybillNo: "NF0009", ShelfID: &shelf.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored, _ := svc.StoreParcel(ctx, p, "tester")
+	old := time.Now().UTC().Add(-4 * 24 * time.Hour).Format(time.RFC3339)
+	_, _ = s.db.ExecContext(ctx, `UPDATE parcels SET stored_at=? WHERE id=?`, old, stored.ID)
+	_, _ = s.db.ExecContext(ctx, `CREATE TRIGGER fail_reminder_insert BEFORE INSERT ON notify_tasks
+		WHEN NEW.type='reminder' BEGIN SELECT RAISE(ABORT, 'forced reminder failure'); END`)
+
+	n, err := svc.GenerateReminders(ctx, 72, "cron")
+	if err == nil {
+		t.Fatal("expected non-unique reminder write error")
+	}
+	if n != 0 {
+		t.Fatalf("generated=%d after failed transaction, want 0", n)
+	}
+}
+
+func TestGenerateRemindersRollsBackWhenAuditFails(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	shelf := &Shelf{Code: "N-10", Capacity: 5, Enabled: true}
+	_, _ = svc.CreateShelf(ctx, shelf, "tester")
+	p := &Parcel{WaybillNo: "NF0010", ShelfID: &shelf.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored, _ := svc.StoreParcel(ctx, p, "tester")
+	old := time.Now().UTC().Add(-4 * 24 * time.Hour).Format(time.RFC3339)
+	_, _ = s.db.ExecContext(ctx, `UPDATE parcels SET stored_at=? WHERE id=?`, old, stored.ID)
+	_, _ = s.db.ExecContext(ctx, `CREATE TRIGGER fail_reminder_audit BEFORE INSERT ON operation_logs
+		WHEN NEW.action='notify.create' AND NEW.detail LIKE '%type=reminder%'
+		BEGIN SELECT RAISE(ABORT, 'forced audit failure'); END`)
+
+	n, err := svc.GenerateReminders(ctx, 72, "cron")
+	if err == nil {
+		t.Fatal("expected reminder audit write error")
+	}
+	if n != 0 {
+		t.Fatalf("generated=%d after failed transaction, want 0", n)
+	}
+	_, total, listErr := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: stored.ID, Type: NotifyTypeReminder}, 1, 50)
+	if listErr != nil || total != 0 {
+		t.Fatalf("reminder tasks after audit rollback=%d err=%v, want 0", total, listErr)
+	}
 }
 
 // TestNotifyStats 通知统计

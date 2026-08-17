@@ -683,51 +683,66 @@ func (svc *Service) GenerateReminders(ctx context.Context, overdueHours int, ope
 	if overdueHours <= 0 {
 		overdueHours = defaultReminderOverdueHours
 	}
-	candidates, err := listReminderCandidates(ctx, svc.store.db, overdueHours, 500)
+	created := 0
+	err := svc.store.WithTx(ctx, func(tx DBTX) error {
+		candidates, err := listReminderCandidates(ctx, tx, overdueHours, 500)
+		if err != nil {
+			return err
+		}
+		if len(candidates) == 0 {
+			return nil
+		}
+		tmpl, err := getEnabledNotifyTemplateByType(ctx, tx, NotifyTypeReminder)
+		if err != nil {
+			if isNoRows(err) {
+				return nil // 无提醒模板，跳过
+			}
+			return err
+		}
+		for _, c := range candidates {
+			// 状态复查与任务、审计写入必须使用同一个事务，避免取件或退回穿过检查窗口。
+			p, err := getParcelByID(ctx, tx, c.ID)
+			if err != nil {
+				return err
+			}
+			if !canNotifyStatus(p.Status) {
+				continue
+			}
+			shelfCode := ""
+			if p.ShelfID != nil {
+				if sh, err := getShelfByID(ctx, tx, *p.ShelfID); err == nil {
+					shelfCode = sh.Code
+				}
+			}
+			in := notifyTaskInput{
+				parcelID:       c.ID,
+				templateID:     tmpl.ID,
+				typ:            NotifyTypeReminder,
+				channel:        tmpl.Channel,
+				title:          tmpl.Title,
+				content:        renderNotifyContent(tmpl.Content, c.WaybillNo, c.RecipientName, p.PickupCode, shelfCode),
+				waybillNo:      c.WaybillNo,
+				recipientName:  c.RecipientName,
+				recipientPhone: c.RecipientPhone,
+				operator:       operator,
+			}
+			task, err := insertNotifyTask(ctx, tx, in)
+			if err != nil {
+				if errIsUniqueViolation(err) {
+					continue // 当日已生成，跳过
+				}
+				return err
+			}
+			if err := logOperation(ctx, tx, "notify.create", "notify_task", task.ID,
+				fmt.Sprintf("parcel=%s waybill=%s type=reminder", strconv.FormatInt(c.ID, 10), c.WaybillNo), operator); err != nil {
+				return err
+			}
+			created++
+		}
+		return nil
+	})
 	if err != nil {
 		return 0, err
-	}
-	if len(candidates) == 0 {
-		return 0, nil
-	}
-	tmpl, err := getEnabledNotifyTemplateByType(ctx, svc.store.db, NotifyTypeReminder)
-	if err != nil {
-		return 0, nil // 无提醒模板，跳过
-	}
-	created := 0
-	for _, c := range candidates {
-		p, err := getParcelByID(ctx, svc.store.db, c.ID)
-		if err != nil || !canNotifyStatus(p.Status) {
-			continue
-		}
-		shelfCode := ""
-		if p.ShelfID != nil {
-			if sh, err := getShelfByID(ctx, svc.store.db, *p.ShelfID); err == nil {
-				shelfCode = sh.Code
-			}
-		}
-		in := notifyTaskInput{
-			parcelID:       c.ID,
-			templateID:     tmpl.ID,
-			typ:            NotifyTypeReminder,
-			channel:        tmpl.Channel,
-			title:          tmpl.Title,
-			content:        renderNotifyContent(tmpl.Content, c.WaybillNo, c.RecipientName, p.PickupCode, shelfCode),
-			waybillNo:      c.WaybillNo,
-			recipientName:  c.RecipientName,
-			recipientPhone: c.RecipientPhone,
-			operator:       operator,
-		}
-		_, err = insertNotifyTask(ctx, svc.store.db, in)
-		if err != nil {
-			if errIsUniqueViolation(err) {
-				continue // 当日已生成，跳过
-			}
-			continue
-		}
-		created++
-		_ = logOperation(ctx, svc.store.db, "notify.create", "notify_task", c.ID,
-			fmt.Sprintf("parcel=%s waybill=%s type=reminder", strconv.FormatInt(c.ID, 10), c.WaybillNo), operator)
 	}
 	return created, nil
 }
