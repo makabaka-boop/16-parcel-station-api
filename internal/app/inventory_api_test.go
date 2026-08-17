@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -645,5 +646,134 @@ func TestAuditZeroDiscrepancyAutoConfirmedHTTP(t *testing.T) {
 	rec2 := doRequest(t, h, http.MethodPost, "/api/v1/audits", body)
 	if rec2.Code != http.StatusCreated {
 		t.Fatalf("create new audit after confirm status=%d, want %d (body=%s)", rec2.Code, http.StatusCreated, rec2.Body.String())
+	}
+}
+
+func TestAuditAllScopeUsesCreationSnapshotHTTP(t *testing.T) {
+	svc, h := newTestAPI(t)
+	ctx := context.Background()
+
+	original := &Shelf{Code: "SS-01", Capacity: 5, Enabled: true}
+	if _, err := svc.CreateShelf(ctx, original, "tester"); err != nil {
+		t.Fatalf("create original shelf: %v", err)
+	}
+	rec := doRequest(t, h, http.MethodPost, "/api/v1/audits", `{"scope":"all"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create all audit status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	audit := decodeData[AuditOrder](t, rec)
+
+	added := &Shelf{Code: "SS-02", Capacity: 5, Enabled: true}
+	if _, err := svc.CreateShelf(ctx, added, "tester"); err != nil {
+		t.Fatalf("create post-snapshot shelf: %v", err)
+	}
+
+	registerAdded := fmt.Sprintf(`{"waybill_no":"SS0002","actual_shelf_id":%d}`, added.ID)
+	actualRec := doRequest(t, h, http.MethodPost, fmt.Sprintf("/api/v1/audits/%d/actual", audit.ID), registerAdded)
+	if actualRec.Code != http.StatusBadRequest {
+		t.Fatalf("register on post-snapshot shelf status=%d, want %d (body=%s)", actualRec.Code, http.StatusBadRequest, actualRec.Body.String())
+	}
+	if env := decodeEnvelope(t, actualRec); env.Code != CodeInvalidParam {
+		t.Fatalf("register post-snapshot shelf code=%d, want %d", env.Code, CodeInvalidParam)
+	}
+
+	registerOriginal := fmt.Sprintf(`{"waybill_no":"SS0001","actual_shelf_id":%d}`, original.ID)
+	if ar := doRequest(t, h, http.MethodPost, fmt.Sprintf("/api/v1/audits/%d/actual", audit.ID), registerOriginal); ar.Code != http.StatusOK {
+		t.Fatalf("register snapshot shelf status=%d body=%s", ar.Code, ar.Body.String())
+	}
+	if sub := doRequest(t, h, http.MethodPost, fmt.Sprintf("/api/v1/audits/%d/submit", audit.ID), ""); sub.Code != http.StatusOK {
+		t.Fatalf("submit audit status=%d body=%s", sub.Code, sub.Body.String())
+	}
+	disc := listDiscrepanciesHTTP(t, h, audit.ID, DiscPending, DiscExtra)
+	confirmBody := fmt.Sprintf(`{"action":"correct_capacity","target_shelf_id":%d}`, added.ID)
+	confirmRec := doRequest(t, h, http.MethodPost, fmt.Sprintf("/api/v1/audit-discrepancies/%d/confirm", disc.ID), confirmBody)
+	if confirmRec.Code != http.StatusBadRequest {
+		t.Fatalf("correct post-snapshot shelf status=%d, want %d (body=%s)", confirmRec.Code, http.StatusBadRequest, confirmRec.Body.String())
+	}
+	if env := decodeEnvelope(t, confirmRec); env.Code != CodeInvalidParam {
+		t.Fatalf("correct post-snapshot shelf code=%d, want %d", env.Code, CodeInvalidParam)
+	}
+	gotAdded, err := svc.GetShelf(ctx, added.ID)
+	if err != nil || gotAdded.Used != 0 {
+		t.Fatalf("post-snapshot shelf used=%d err=%v, want unchanged 0", gotAdded.Used, err)
+	}
+
+	// 新货架不在 all 盘点快照中，因此也不应被该盘点锁定。
+	singleBody := fmt.Sprintf(`{"scope":"single","shelf_id":%d}`, added.ID)
+	if singleRec := doRequest(t, h, http.MethodPost, "/api/v1/audits", singleBody); singleRec.Code != http.StatusCreated {
+		t.Fatalf("create single audit for post-snapshot shelf status=%d body=%s", singleRec.Code, singleRec.Body.String())
+	}
+}
+
+func TestMigrateBackfillsOpenAuditShelfLocks(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open initial store: %v", err)
+	}
+	svc := NewService(s)
+	ctx := context.Background()
+
+	s1 := &Shelf{Code: "MG-01", Capacity: 5, Enabled: true}
+	s2 := &Shelf{Code: "MG-02", Capacity: 5, Enabled: true}
+	if _, err := svc.CreateShelf(ctx, s1, "tester"); err != nil {
+		t.Fatalf("create s1: %v", err)
+	}
+	if _, err := svc.CreateShelf(ctx, s2, "tester"); err != nil {
+		t.Fatalf("create s2: %v", err)
+	}
+	allAudit, err := svc.CreateAuditOrder(ctx, &CreateAuditOrderRequest{Scope: AuditScopeAll}, "tester")
+	if err != nil {
+		t.Fatalf("create all audit: %v", err)
+	}
+
+	s3 := &Shelf{Code: "MG-03", Capacity: 5, Enabled: true}
+	if _, err := svc.CreateShelf(ctx, s3, "tester"); err != nil {
+		t.Fatalf("create s3: %v", err)
+	}
+	singleAudit, err := svc.CreateAuditOrder(ctx, &CreateAuditOrderRequest{Scope: AuditScopeSingle, ShelfID: s3.ID}, "tester")
+	if err != nil {
+		t.Fatalf("create single audit: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE audit_orders SET status='submitted' WHERE id=?`, singleAudit.ID); err != nil {
+		t.Fatalf("mark legacy audit submitted: %v", err)
+	}
+	// 模拟旧版数据库：有未结束盘点，但还没有货架锁表。
+	if _, err := s.db.ExecContext(ctx, `DROP TABLE audit_shelf_locks`); err != nil {
+		t.Fatalf("drop legacy lock table: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close initial store: %v", err)
+	}
+
+	upgraded, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open upgraded store: %v", err)
+	}
+	t.Cleanup(func() { _ = upgraded.Close() })
+	rows, err := upgraded.db.QueryContext(ctx, `SELECT audit_id,shelf_id FROM audit_shelf_locks ORDER BY shelf_id`)
+	if err != nil {
+		t.Fatalf("query backfilled locks: %v", err)
+	}
+	defer rows.Close()
+	locks := make(map[int64]int64)
+	for rows.Next() {
+		var auditID, shelfID int64
+		if err := rows.Scan(&auditID, &shelfID); err != nil {
+			t.Fatalf("scan backfilled lock: %v", err)
+		}
+		locks[shelfID] = auditID
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate backfilled locks: %v", err)
+	}
+	want := map[int64]int64{s1.ID: allAudit.ID, s2.ID: allAudit.ID, s3.ID: singleAudit.ID}
+	if len(locks) != len(want) {
+		t.Fatalf("backfilled locks=%v, want %v", locks, want)
+	}
+	for shelfID, auditID := range want {
+		if locks[shelfID] != auditID {
+			t.Fatalf("lock for shelf %d=%d, want audit %d (all locks=%v)", shelfID, locks[shelfID], auditID, locks)
+		}
 	}
 }

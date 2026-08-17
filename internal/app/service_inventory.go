@@ -218,7 +218,11 @@ func (svc *Service) RegisterAuditActual(ctx context.Context, req *RegisterAuditA
 		if err != nil {
 			return wrapNotFound(err, "shelf")
 		}
-		if !shelfInAuditScope(a, sh.ID) {
+		inScope, err := shelfInAuditScope(a, sh.ID)
+		if err != nil {
+			return err
+		}
+		if !inScope {
 			return errf(CodeInvalidParam, "shelf %s is not in audit scope", sh.Code)
 		}
 
@@ -519,7 +523,11 @@ func (svc *Service) ConfirmAuditDiscrepancy(ctx context.Context, req *ConfirmAud
 			if err != nil {
 				return wrapNotFound(err, "shelf")
 			}
-			if !shelfInAuditScope(a, sh.ID) {
+			inScope, err := shelfInAuditScope(a, sh.ID)
+			if err != nil {
+				return err
+			}
+			if !inScope {
 				return errf(CodeInvalidParam, "shelf %s is not in audit scope", sh.Code)
 			}
 			// 统计该盘点中该货架 has_physical=1 的去重实际包裹数
@@ -705,13 +713,44 @@ func shelfHasOpenAudit(ctx context.Context, db DBTX, shelfID int64) (bool, error
 	return n > 0, err
 }
 
-// shelfInAuditScope 判断货架是否属于盘点单范围：
-// single 仅限盘点单绑定的货架；all 允许任意存在的货架。
-func shelfInAuditScope(a *AuditOrder, shelfID int64) bool {
+// shelfInAuditScope 判断货架是否属于盘点单创建时的范围快照。
+func shelfInAuditScope(a *AuditOrder, shelfID int64) (bool, error) {
 	if a.Scope == AuditScopeSingle {
-		return a.ShelfID != nil && *a.ShelfID == shelfID
+		return a.ShelfID != nil && *a.ShelfID == shelfID, nil
 	}
-	return true
+	if a.Scope != AuditScopeAll {
+		return false, fmt.Errorf("invalid audit scope %q", a.Scope)
+	}
+	shelfIDs, err := parseShelfSnapshotIDs(a.ShelfSnapshot)
+	if err != nil {
+		return false, fmt.Errorf("decode shelf snapshot for audit %d: %w", a.ID, err)
+	}
+	for _, id := range shelfIDs {
+		if id == shelfID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func parseShelfSnapshotIDs(snapshot string) ([]int64, error) {
+	var entries []shelfSnapshotEntry
+	if err := json.Unmarshal([]byte(snapshot), &entries); err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(entries))
+	seen := make(map[int64]struct{}, len(entries))
+	for _, entry := range entries {
+		if entry.ShelfID <= 0 {
+			return nil, fmt.Errorf("invalid shelf_id %d", entry.ShelfID)
+		}
+		if _, ok := seen[entry.ShelfID]; ok {
+			continue
+		}
+		seen[entry.ShelfID] = struct{}{}
+		ids = append(ids, entry.ShelfID)
+	}
+	return ids, nil
 }
 
 // listShelfParcelsForSnapshot 列出指定货架上处于在架状态（stored/stranded）的未归档包裹，用于盘点明细快照

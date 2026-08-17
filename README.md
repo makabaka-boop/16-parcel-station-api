@@ -214,7 +214,7 @@ curl -s localhost:8121/health
 
 围绕货架包裹实物与系统台账的核对，提供盘点单创建、实物登记、提交识别差异、差异处理与统计共 **9 个接口**。
 
-- **盘点范围 scope**：`single`（单货架，须传 `shelf_id`）/ `all`（全部未归档货架）
+- **盘点范围 scope**：`single`（单货架，须传 `shelf_id`）/ `all`（创建时全部未归档货架的快照）
 - **盘点单 status**：`draft`（进行中，可登记实物）→ `submitted`（已提交，差异待确认）→ `confirmed`（已确认，差异处理完毕，不得再修改）
 - **三类差异**：`missing`（系统有实物无）/ `extra`（实物有系统无）/ `shelf_mismatch`（货架位置不一致）
 - **差异 status**：`pending`（待处理）/ `resolved`（已处理）
@@ -291,7 +291,7 @@ curl -s localhost:8121/api/v1/stats/audits
 - **退回**：必须填写 `reason`
 - **滞留**：仅 `stored` 状态可标记
 - **归档货架**：`used=0` 方可软归档
-- **盘点 scope**：`single` 须传 `shelf_id`，`all` 遍历全部未归档货架
+- **盘点 scope**：`single` 须传 `shelf_id`，`all` 以创建时遍历到的未归档货架为固定快照
 - **盘点并发**：同范围已有未结束（`draft`/`submitted`）盘点 → 冲突；DB 唯一索引兜底
 - **盘点登记**：仅 `draft` 可登记实物；`actual_shelf_id` 须存在且属于盘点范围；`waybill_no` 6-40 位
 - **盘点提交**：仅 `draft` 可提交；提交即识别 `missing`/`extra`/`shelf_mismatch` 并持久化（pending）

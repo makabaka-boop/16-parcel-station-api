@@ -239,7 +239,78 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
+	if err := s.backfillAuditShelfLocks(ctx); err != nil {
+		return fmt.Errorf("migrate audit shelf locks: %w", err)
+	}
 	return nil
+}
+
+// backfillAuditShelfLocks 为升级前已处于 draft/submitted 的盘点单补齐货架锁。
+func (s *Store) backfillAuditShelfLocks(ctx context.Context) error {
+	type openAudit struct {
+		id            int64
+		scope         string
+		shelfID       sql.NullInt64
+		shelfSnapshot string
+	}
+
+	return s.WithTx(ctx, func(tx DBTX) error {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT id,scope,shelf_id,shelf_snapshot FROM audit_orders WHERE status IN ('draft','submitted') ORDER BY id ASC`)
+		if err != nil {
+			return err
+		}
+		var audits []openAudit
+		for rows.Next() {
+			var a openAudit
+			if err := rows.Scan(&a.id, &a.scope, &a.shelfID, &a.shelfSnapshot); err != nil {
+				rows.Close()
+				return err
+			}
+			audits = append(audits, a)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		for _, a := range audits {
+			var shelfIDs []int64
+			switch {
+			case a.scope == AuditScopeSingle && a.shelfID.Valid:
+				shelfIDs = []int64{a.shelfID.Int64}
+			case a.scope == AuditScopeAll && !a.shelfID.Valid:
+				shelfIDs, err = parseShelfSnapshotIDs(a.shelfSnapshot)
+				if err != nil {
+					return fmt.Errorf("decode shelf snapshot for audit %d: %w", a.id, err)
+				}
+			default:
+				return fmt.Errorf("audit %d has inconsistent scope %q and shelf_id", a.id, a.scope)
+			}
+
+			for _, shelfID := range shelfIDs {
+				var lockedBy int64
+				err := tx.QueryRowContext(ctx,
+					`SELECT audit_id FROM audit_shelf_locks WHERE shelf_id=?`, shelfID).Scan(&lockedBy)
+				switch {
+				case err == nil && lockedBy == a.id:
+					continue
+				case err == nil:
+					return fmt.Errorf("shelf %d is referenced by open audits %d and %d", shelfID, lockedBy, a.id)
+				case !errors.Is(err, sql.ErrNoRows):
+					return err
+				}
+				if _, err := tx.ExecContext(ctx,
+					`INSERT INTO audit_shelf_locks(audit_id,shelf_id,created_at) VALUES(?,?,?)`,
+					a.id, shelfID, nowTS()); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // SeedCouriers 写入示例快递公司（已存在则跳过）
