@@ -647,3 +647,146 @@ func TestAuditZeroDiscrepancyAutoConfirmedHTTP(t *testing.T) {
 		t.Fatalf("create new audit after confirm status=%d, want %d (body=%s)", rec2.Code, http.StatusCreated, rec2.Body.String())
 	}
 }
+
+// TestAuditAllScopeRejectsNewShelfHTTP: 全货架盘点单创建后系统新增货架，新增货架不属于
+// 本次盘点范围：在其上登记实物、提交后对货架占用更正均应被拒绝（范围校验依据创建快照，
+// 而非当前货架全集）。
+func TestAuditAllScopeRejectsNewShelfHTTP(t *testing.T) {
+	svc, h := newTestAPI(t)
+	ctx := context.Background()
+
+	// 仅创建 s1，随后创建 all 盘点（快照只含 s1）
+	s1 := &Shelf{Code: "NS-01", Capacity: 5, Enabled: true}
+	if _, err := svc.CreateShelf(ctx, s1, "tester"); err != nil {
+		t.Fatalf("create s1: %v", err)
+	}
+	p := &Parcel{WaybillNo: "NS0001", ShelfID: &s1.ID, RecipientName: "甲", RecipientPhone: "13800138000"}
+	if _, err := svc.StoreParcel(ctx, p, "tester"); err != nil {
+		t.Fatalf("store p: %v", err)
+	}
+
+	rec := doRequest(t, h, http.MethodPost, "/api/v1/audits", `{"scope":"all"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create all audit status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	a := decodeData[AuditOrder](t, rec)
+
+	// 盘点单创建后新增货架 s2（不在创建快照中）
+	s2 := &Shelf{Code: "NS-02", Capacity: 5, Enabled: true}
+	if _, err := svc.CreateShelf(ctx, s2, "tester"); err != nil {
+		t.Fatalf("create s2: %v", err)
+	}
+
+	// 在 s2 上登记实物应被拒绝：1001 参数校验失败（货架不在盘点范围）
+	regBody := fmt.Sprintf(`{"waybill_no":"NS0002","actual_shelf_id":%d}`, s2.ID)
+	ar := doRequest(t, h, http.MethodPost, fmt.Sprintf("/api/v1/audits/%d/actual", a.ID), regBody)
+	if ar.Code != http.StatusBadRequest {
+		t.Fatalf("register actual on new shelf status=%d, want %d (body=%s)", ar.Code, http.StatusBadRequest, ar.Body.String())
+	}
+	if env := decodeEnvelope(t, ar); env.Code != CodeInvalidParam {
+		t.Fatalf("register actual on new shelf error code=%d, want %d", env.Code, CodeInvalidParam)
+	}
+
+	// 在 s1（快照内）登记实物应成功，提交生成 extra 差异
+	okBody := fmt.Sprintf(`{"waybill_no":%q,"actual_shelf_id":%d}`, p.WaybillNo, s1.ID)
+	ok := doRequest(t, h, http.MethodPost, fmt.Sprintf("/api/v1/audits/%d/actual", a.ID), okBody)
+	if ok.Code != http.StatusOK {
+		t.Fatalf("register actual on snapshot shelf status=%d body=%s", ok.Code, ok.Body.String())
+	}
+	extraBody := fmt.Sprintf(`{"waybill_no":"NSEXTRA1","actual_shelf_id":%d}`, s1.ID)
+	ex := doRequest(t, h, http.MethodPost, fmt.Sprintf("/api/v1/audits/%d/actual", a.ID), extraBody)
+	if ex.Code != http.StatusOK {
+		t.Fatalf("register extra on snapshot shelf status=%d body=%s", ex.Code, ex.Body.String())
+	}
+	sub := doRequest(t, h, http.MethodPost, fmt.Sprintf("/api/v1/audits/%d/submit", a.ID), "")
+	if sub.Code != http.StatusOK {
+		t.Fatalf("submit status=%d body=%s", sub.Code, sub.Body.String())
+	}
+	if decodeData[AuditOrder](t, sub).ExtraCount != 1 {
+		t.Fatalf("extra_count mismatch")
+	}
+
+	// 对 extra 差异执行 correct_capacity 但指定新增货架 s2 → 应拒绝（不在盘点范围）
+	dr := listDiscrepanciesHTTP(t, h, a.ID, DiscPending, DiscExtra)
+	cb := fmt.Sprintf(`{"action":"correct_capacity","target_shelf_id":%d}`, s2.ID)
+	cr := doRequest(t, h, http.MethodPost, fmt.Sprintf("/api/v1/audit-discrepancies/%d/confirm", dr.ID), cb)
+	if cr.Code != http.StatusBadRequest {
+		t.Fatalf("correct_capacity on new shelf status=%d, want %d (body=%s)", cr.Code, http.StatusBadRequest, cr.Body.String())
+	}
+	if env := decodeEnvelope(t, cr); env.Code != CodeInvalidParam {
+		t.Fatalf("correct_capacity on new shelf error code=%d, want %d", env.Code, CodeInvalidParam)
+	}
+
+	// s2 的 used 未被盘点修改（仍为 0）
+	s2Sh, _ := svc.GetShelf(ctx, s2.ID)
+	if s2Sh.Used != 0 {
+		t.Fatalf("new shelf used=%d, want 0 (out of audit scope)", s2Sh.Used)
+	}
+}
+
+// TestAuditBackfillShelfLocksMigration: 模拟升级前已存在的未结束盘点单（无货架锁），
+// 重新执行迁移后应按创建快照补建货架锁；随后新建覆盖其货架的盘点应冲突。
+func TestAuditBackfillShelfLocksMigration(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	svc := NewService(s)
+
+	// 两个货架 + 各一件在架包裹
+	s1 := &Shelf{Code: "BF-01", Capacity: 5, Enabled: true}
+	s2 := &Shelf{Code: "BF-02", Capacity: 5, Enabled: true}
+	if _, err := svc.CreateShelf(ctx, s1, "tester"); err != nil {
+		t.Fatalf("create s1: %v", err)
+	}
+	if _, err := svc.CreateShelf(ctx, s2, "tester"); err != nil {
+		t.Fatalf("create s2: %v", err)
+	}
+	if _, err := svc.StoreParcel(ctx, &Parcel{WaybillNo: "BF0001", ShelfID: &s1.ID, RecipientName: "甲", RecipientPhone: "13800138000"}, "tester"); err != nil {
+		t.Fatalf("store p1: %v", err)
+	}
+	if _, err := svc.StoreParcel(ctx, &Parcel{WaybillNo: "BF0002", ShelfID: &s2.ID, RecipientName: "乙", RecipientPhone: "13800138001"}, "tester"); err != nil {
+		t.Fatalf("store p2: %v", err)
+	}
+
+	// 创建一张 all 盘点单（此时已有货架锁），随后手动删除其全部锁以模拟“升级前存量盘点”
+	a, err := svc.CreateAuditOrder(ctx, &CreateAuditOrderRequest{Scope: AuditScopeAll}, "tester")
+	if err != nil {
+		t.Fatalf("create all audit: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `DELETE FROM audit_shelf_locks WHERE audit_id=?`, a.ID); err != nil {
+		t.Fatalf("strip locks: %v", err)
+	}
+
+	// 删除锁后，DB 级互斥失效：新建覆盖 s1 的 single 盘点会“成功”占用同一货架（重现缺陷）
+	leak, err := svc.CreateAuditOrder(ctx, &CreateAuditOrderRequest{Scope: AuditScopeSingle, ShelfID: s1.ID}, "tester")
+	if err != nil {
+		t.Fatalf("create single on locked shelf before backfill: %v", err)
+	}
+	// 清理这张“泄漏”盘点单及其锁，恢复到“仅存量 all 盘点、无锁”的升级前状态
+	if _, err := s.DB().ExecContext(ctx, `DELETE FROM audit_shelf_locks WHERE audit_id=?`, leak.ID); err != nil {
+		t.Fatalf("strip leak locks: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `UPDATE audit_orders SET status='confirmed' WHERE id=?`, leak.ID); err != nil {
+		t.Fatalf("close leak audit: %v", err)
+	}
+
+	// 重新执行迁移：应按存量 all 盘点的创建快照补建 s1、s2 的货架锁
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("migrate backfill: %v", err)
+	}
+
+	var lockCount int64
+	if err := s.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_shelf_locks WHERE audit_id=?`, a.ID).Scan(&lockCount); err != nil {
+		t.Fatalf("count locks: %v", err)
+	}
+	if lockCount != 2 {
+		t.Fatalf("backfilled lock count=%d, want 2 (s1+s2)", lockCount)
+	}
+
+	// 补建锁后，新建覆盖 s1 的 single 盘点应冲突（DB 货架锁互斥），不再并发占用同一货架
+	_, err = svc.CreateAuditOrder(ctx, &CreateAuditOrderRequest{Scope: AuditScopeSingle, ShelfID: s1.ID}, "tester")
+	if err == nil {
+		t.Fatalf("create single on backfilled-locked shelf: expected conflict, got nil")
+	} else if asAppError(err).code != CodeConflict {
+		t.Fatalf("create single on backfilled-locked shelf error code=%d, want %d", asAppError(err).code, CodeConflict)
+	}
+}

@@ -239,6 +239,62 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
+	// audit_shelf_locks 为迭代二新增表：新建盘点单在创建事务内即插入锁，但升级前已存在
+	// 的未结束（draft/submitted）盘点单没有锁，会与新建盘点并发占用同一货架。建表完成后
+	// 按各盘点单创建快照补建货架锁，使存量盘点与新建盘点获得同等的 DB 级互斥保护。
+	if err := s.backfillAuditShelfLocks(ctx); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	return nil
+}
+
+// backfillAuditShelfLocks 为升级前已存在的未结束（draft/submitted）盘点单按其创建快照补建
+// 货架锁。使用 INSERT OR IGNORE 保证幂等：重启重复执行不会因已存在的锁而失败；对升级前因
+// audit_orders 部分唯一索引缺口而并存的 all 与覆盖其货架的 single 盘点（同一货架被两张未结束
+// 盘点同时声称），先处理的盘点先获得该货架锁，后到者跳过冲突货架，避免迁移中断启动。
+func (s *Store) backfillAuditShelfLocks(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, shelf_snapshot FROM audit_orders WHERE status IN ('draft','submitted')`)
+	if err != nil {
+		return fmt.Errorf("load open audits: %w", err)
+	}
+	type pending struct {
+		auditID  int64
+		snapshot string
+	}
+	var todo []pending
+	for rows.Next() {
+		var (
+			id       int64
+			snapshot string
+		)
+		if err := rows.Scan(&id, &snapshot); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan open audit: %w", err)
+		}
+		todo = append(todo, pending{auditID: id, snapshot: snapshot})
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return fmt.Errorf("close open audits: %w", cerr)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate open audits: %w", err)
+	}
+
+	now := nowTS()
+	for _, p := range todo {
+		ids, err := shelfIDsFromSnapshot(p.snapshot)
+		if err != nil {
+			return fmt.Errorf("parse snapshot audit %d: %w", p.auditID, err)
+		}
+		for _, sid := range ids {
+			if _, err := s.db.ExecContext(ctx,
+				`INSERT OR IGNORE INTO audit_shelf_locks(audit_id,shelf_id,created_at) VALUES(?,?,?)`,
+				p.auditID, sid, now); err != nil {
+				return fmt.Errorf("backfill lock audit %d shelf %d: %w", p.auditID, sid, err)
+			}
+		}
+	}
 	return nil
 }
 

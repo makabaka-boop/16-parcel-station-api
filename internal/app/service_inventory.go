@@ -706,12 +706,47 @@ func shelfHasOpenAudit(ctx context.Context, db DBTX, shelfID int64) (bool, error
 }
 
 // shelfInAuditScope 判断货架是否属于盘点单范围：
-// single 仅限盘点单绑定的货架；all 允许任意存在的货架。
+//   - single：仅限盘点单绑定的货架；
+//   - all：仅限盘点单创建快照中包含的货架。全货架盘点单创建后系统新增的货架不在本次
+//     盘点范围之内，不得在其上登记实物或执行货架占用更正，否则盘点结果会包含创建快照
+//     之外的数据并可能修改未纳入盘点范围的货架容量。
 func shelfInAuditScope(a *AuditOrder, shelfID int64) bool {
 	if a.Scope == AuditScopeSingle {
 		return a.ShelfID != nil && *a.ShelfID == shelfID
 	}
-	return true
+	return shelfInAuditSnapshot(a, shelfID)
+}
+
+// shelfInAuditSnapshot 解析盘点单货架占用快照，判断指定货架是否在创建快照中。
+// 快照为空或解析失败时返回 false（fail-closed：拒绝范围外货架）。
+func shelfInAuditSnapshot(a *AuditOrder, shelfID int64) bool {
+	ids, err := shelfIDsFromSnapshot(a.ShelfSnapshot)
+	if err != nil {
+		return false
+	}
+	for _, id := range ids {
+		if id == shelfID {
+			return true
+		}
+	}
+	return false
+}
+
+// shelfIDsFromSnapshot 解析盘点单货架占用快照，返回其中包含的货架 ID 列表。
+// 用于全货架盘点的范围校验，以及升级迁移时为存量盘点单补建货架锁。
+func shelfIDsFromSnapshot(snapshot string) ([]int64, error) {
+	if snapshot == "" {
+		return nil, nil
+	}
+	var entries []shelfSnapshotEntry
+	if err := json.Unmarshal([]byte(snapshot), &entries); err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, e.ShelfID)
+	}
+	return ids, nil
 }
 
 // listShelfParcelsForSnapshot 列出指定货架上处于在架状态（stored/stranded）的未归档包裹，用于盘点明细快照
