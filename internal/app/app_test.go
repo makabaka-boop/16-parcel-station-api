@@ -726,3 +726,178 @@ func TestNotifyStats(t *testing.T) {
 		t.Fatalf("notify_pickup_rate=%v, want 1.0", stats.NotifyPickupRate)
 	}
 }
+
+// setupReminderCandidate 准备一个已入库的包裹并返回其提醒候选与启用模板。
+func setupReminderCandidate(t *testing.T, svc *Service, s *Store, ctx context.Context, waybill string) (reminderCandidate, *NotifyTemplate) {
+	t.Helper()
+	shelf := &Shelf{Code: "N-09", Capacity: 5, Enabled: true}
+	if _, err := svc.CreateShelf(ctx, shelf, "tester"); err != nil {
+		t.Fatalf("create shelf: %v", err)
+	}
+	p := &Parcel{WaybillNo: waybill, ShelfID: &shelf.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored, err := svc.StoreParcel(ctx, p, "tester")
+	if err != nil {
+		t.Fatalf("store parcel: %v", err)
+	}
+	tmpl, err := getEnabledNotifyTemplateByType(ctx, s.db, NotifyTypeReminder)
+	if err != nil {
+		t.Fatalf("get reminder template: %v", err)
+	}
+	c := reminderCandidate{
+		ID: stored.ID, WaybillNo: stored.WaybillNo,
+		RecipientName: stored.RecipientName, RecipientPhone: stored.RecipientPhone,
+	}
+	return c, tmpl
+}
+
+// TestGenerateReminderForCandidate_PickedSkipped 模拟并发：候选在 list 时为 stored，
+// 但写入前包裹被取件核销。事务内重新校验状态后应跳过，不生成提醒任务。
+func TestGenerateReminderForCandidate_PickedSkipped(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	c, tmpl := setupReminderCandidate(t, svc, s, ctx, "RG0001")
+
+	// 候选确定后、生成提醒前，包裹被取件核销
+	if _, err := svc.Pickup(ctx, getPickupCode(t, svc, c.ID), "T-1", "clerk"); err != nil {
+		t.Fatalf("pickup: %v", err)
+	}
+
+	ok, err := svc.generateReminderForCandidate(ctx, c, tmpl, "cron")
+	if err != nil {
+		t.Fatalf("generate for picked parcel: unexpected err %v", err)
+	}
+	if ok {
+		t.Fatal("expected no task created for picked parcel, got ok=true")
+	}
+	if _, total, _ := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: c.ID, Type: NotifyTypeReminder}, 1, 50); total != 0 {
+		t.Fatalf("expected 0 reminder task for picked parcel, got %d", total)
+	}
+}
+
+// TestGenerateReminderForCandidate_ReturnedSkipped 模拟并发：写入前包裹被退回。
+func TestGenerateReminderForCandidate_ReturnedSkipped(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	c, tmpl := setupReminderCandidate(t, svc, s, ctx, "RG0002")
+
+	// 候选确定后、生成提醒前，包裹被退回
+	if _, err := svc.ReturnParcel(ctx, c.ID, "收件人拒收", "tester"); err != nil {
+		t.Fatalf("return: %v", err)
+	}
+
+	ok, err := svc.generateReminderForCandidate(ctx, c, tmpl, "cron")
+	if err != nil {
+		t.Fatalf("generate for returned parcel: unexpected err %v", err)
+	}
+	if ok {
+		t.Fatal("expected no task created for returned parcel, got ok=true")
+	}
+	if _, total, _ := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: c.ID, Type: NotifyTypeReminder}, 1, 50); total != 0 {
+		t.Fatalf("expected 0 reminder task for returned parcel, got %d", total)
+	}
+}
+
+// TestGenerateReminderForCandidate_SurfacesWriteError 非「每日唯一」冲突的写入异常
+// 必须以错误返回，而不是被静默忽略。
+func TestGenerateReminderForCandidate_SurfacesWriteError(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	c, tmpl := setupReminderCandidate(t, svc, s, ctx, "RG0003")
+
+	// 安装触发器，使 notify_tasks 的 INSERT 一律失败（非唯一冲突错误）
+	if _, err := s.db.ExecContext(ctx,
+		`CREATE TRIGGER trg_fail_notify_insert BEFORE INSERT ON notify_tasks `+
+			`BEGIN SELECT RAISE(ABORT, 'forced insert failure'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	ok, err := svc.generateReminderForCandidate(ctx, c, tmpl, "cron")
+	if err == nil {
+		t.Fatal("expected error from failed insert, got nil")
+	}
+	if ok {
+		t.Fatal("expected ok=false on failed insert")
+	}
+	if errIsUniqueViolation(err) {
+		t.Fatalf("error should not be a unique violation: %v", err)
+	}
+	if !strings.Contains(err.Error(), "forced insert failure") {
+		t.Fatalf("error should surface trigger reason, got: %v", err)
+	}
+}
+
+// TestGenerateReminderForCandidate_Success 正常生成提醒任务，并校验审计 target_id 为任务 ID。
+func TestGenerateReminderForCandidate_Success(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	c, tmpl := setupReminderCandidate(t, svc, s, ctx, "RG0004")
+
+	ok, err := svc.generateReminderForCandidate(ctx, c, tmpl, "cron")
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected task created, got ok=false")
+	}
+	tasks, total, err := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: c.ID, Type: NotifyTypeReminder}, 1, 50)
+	if err != nil || total != 1 || len(tasks) != 1 {
+		t.Fatalf("expected 1 reminder task, got %d/%d err=%v", len(tasks), total, err)
+	}
+	// 审计日志 target_id 应为任务 ID（而非包裹 ID）
+	_, logTotal, _ := svc.ListLogs(ctx, "notify_task", tasks[0].ID, 1, 50)
+	if logTotal < 1 {
+		t.Fatalf("expected >=1 audit log for notify_task %d, got %d", tasks[0].ID, logTotal)
+	}
+}
+
+// TestGenerateReminders_SurfacesWriteError 批量生成过程中，非每日唯一冲突的写入异常
+// 必须以错误返回给调用方，而非返回正常结果。
+func TestGenerateReminders_SurfacesWriteError(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	shelf := &Shelf{Code: "N-10", Capacity: 5, Enabled: true}
+	svc.CreateShelf(ctx, shelf, "tester")
+	p := &Parcel{WaybillNo: "RG0005", ShelfID: &shelf.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored, _ := svc.StoreParcel(ctx, p, "tester")
+	// 满足 72 小时超时，使其成为提醒候选
+	old := time.Now().UTC().Add(-4 * 24 * time.Hour).Format(time.RFC3339)
+	_, _ = s.db.ExecContext(ctx, `UPDATE parcels SET stored_at=? WHERE id=?`, old, stored.ID)
+
+	// 安装触发器，使 INSERT 失败（候选 list 的 NOT EXISTS 仅 SELECT，不触发）
+	if _, err := s.db.ExecContext(ctx,
+		`CREATE TRIGGER trg_fail_notify_insert2 BEFORE INSERT ON notify_tasks `+
+			`BEGIN SELECT RAISE(ABORT, 'forced insert failure'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	n, err := svc.GenerateReminders(ctx, 72, "cron")
+	if err == nil {
+		t.Fatal("expected error from failed batch insert, got nil")
+	}
+	if n != 0 {
+		t.Fatalf("expected generated=0 on insert failure, got %d", n)
+	}
+	if errIsUniqueViolation(err) {
+		t.Fatalf("error should not be a unique violation: %v", err)
+	}
+}
+
+// getPickupCode 取包裹取件码
+func getPickupCode(t *testing.T, svc *Service, id int64) string {
+	t.Helper()
+	p, err := svc.GetParcel(context.Background(), id)
+	if err != nil {
+		t.Fatalf("get parcel %d: %v", id, err)
+	}
+	return p.PickupCode
+}

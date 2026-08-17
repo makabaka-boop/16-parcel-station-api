@@ -677,8 +677,15 @@ func (svc *Service) createFirstNotifyTask(ctx context.Context, tx DBTX, p *Parce
 // defaultReminderOverdueHours 超过该小时数未取件则可发起提醒
 const defaultReminderOverdueHours = 72
 
-// GenerateReminders 为超时未取的包裹生成提醒任务（同一包裹同一类型每日唯一由数据库保障）。
+// GenerateReminders 为超时未取的包裹生成提醒任务。
+//
+// 状态校验与任务写入在同一事务内完成（Store 限定单连接，事务期间独占连接，
+// 取件核销/退回等写事务无法插入到两者之间），避免并发下已取件或已退回的包裹
+// 仍被写入新的提醒任务。同一包裹同一类型每日唯一由数据库 UNIQUE 约束保障。
+//
 // 返回新生成的任务数。overdueHours<=0 时使用默认值。
+// 批量写入过程中，除「当日唯一冲突」外，任一包裹的写入异常都会以错误返回，
+// 不再静默忽略，使调用方可感知失败并按需重试（重跑幂等：当日已生成的会被跳过）。
 func (svc *Service) GenerateReminders(ctx context.Context, overdueHours int, operator string) (int, error) {
 	if overdueHours <= 0 {
 		overdueHours = defaultReminderOverdueHours
@@ -696,13 +703,44 @@ func (svc *Service) GenerateReminders(ctx context.Context, overdueHours int, ope
 	}
 	created := 0
 	for _, c := range candidates {
-		p, err := getParcelByID(ctx, svc.store.db, c.ID)
-		if err != nil || !canNotifyStatus(p.Status) {
-			continue
+		ok, err := svc.generateReminderForCandidate(ctx, c, tmpl, operator)
+		if err != nil {
+			// 非「每日唯一」冲突的写入异常需向调用方暴露，避免静默失败导致审计不完整
+			return created, err
+		}
+		if ok {
+			created++
+		}
+	}
+	return created, nil
+}
+
+// generateReminderForCandidate 在单个事务内完成「校验包裹状态 + 写入提醒任务 + 审计」，
+// 确保校验与写入原子，杜绝并发下读到已取件/已退回的陈旧状态。
+//
+// 返回 (是否新增任务, 错误)。下列预期情况返回 ok=false 且 err=nil（跳过，非失败）：
+//   - 包裹在校验前已被归档/删除（no rows）；
+//   - 包裹已被取件核销或退回（不可通知状态）；
+//   - 当日已生成同类型任务（UNIQUE 约束冲突）。
+//
+// 其它写入异常返回 err，由调用方决定是否中止批量。
+func (svc *Service) generateReminderForCandidate(ctx context.Context, c reminderCandidate, tmpl *NotifyTemplate, operator string) (bool, error) {
+	created := false
+	err := svc.store.WithTx(ctx, func(tx DBTX) error {
+		// 事务内重新校验包裹状态：与任务写入同事务，杜绝并发下读到已取件/已退回的陈旧状态
+		p, err := getParcelByID(ctx, tx, c.ID)
+		if err != nil {
+			if isNoRows(err) {
+				return nil // 包裹在校验前已归档/删除，跳过
+			}
+			return err
+		}
+		if !canNotifyStatus(p.Status) {
+			return nil // 已取件/已退回，跳过
 		}
 		shelfCode := ""
 		if p.ShelfID != nil {
-			if sh, err := getShelfByID(ctx, svc.store.db, *p.ShelfID); err == nil {
+			if sh, err := getShelfByID(ctx, tx, *p.ShelfID); err == nil {
 				shelfCode = sh.Code
 			}
 		}
@@ -718,18 +756,19 @@ func (svc *Service) GenerateReminders(ctx context.Context, overdueHours int, ope
 			recipientPhone: c.RecipientPhone,
 			operator:       operator,
 		}
-		_, err = insertNotifyTask(ctx, svc.store.db, in)
+		task, err := insertNotifyTask(ctx, tx, in)
 		if err != nil {
 			if errIsUniqueViolation(err) {
-				continue // 当日已生成，跳过
+				return nil // 当日已生成，跳过
 			}
-			continue
+			return err // 其它写入异常，交由调用方处理
 		}
-		created++
-		_ = logOperation(ctx, svc.store.db, "notify.create", "notify_task", c.ID,
+		_ = logOperation(ctx, tx, "notify.create", "notify_task", task.ID,
 			fmt.Sprintf("parcel=%s waybill=%s type=reminder", strconv.FormatInt(c.ID, 10), c.WaybillNo), operator)
-	}
-	return created, nil
+		created = true
+		return nil
+	})
+	return created, err
 }
 
 // ---- 通知统计 ----
