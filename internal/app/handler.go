@@ -439,3 +439,183 @@ func (a *API) MarkStranded(w http.ResponseWriter, r *http.Request) {
 	}
 	writeOK(w, out)
 }
+
+// Notifications: templates
+type notifyTemplateReq struct {
+	Code    string `json:"code"`
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Channel string `json:"channel"`
+	Title   string `json:"title"`
+	Content string `json:"content"`
+	Enabled *bool  `json:"enabled"`
+}
+
+func tmplEnabled(req *notifyTemplateReq) bool {
+	if req.Enabled != nil {
+		return *req.Enabled
+	}
+	return true
+}
+
+func (a *API) CreateNotifyTemplate(w http.ResponseWriter, r *http.Request) {
+	var req notifyTemplateReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	t := &NotifyTemplate{Code: req.Code, Name: req.Name, Type: req.Type, Channel: req.Channel, Title: req.Title, Content: req.Content, Enabled: tmplEnabled(&req)}
+	out, err := a.svc.CreateNotifyTemplate(r.Context(), t, operatorFrom(r))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeCreated(w, out)
+}
+
+func (a *API) GetNotifyTemplate(w http.ResponseWriter, r *http.Request) {
+	getByID(w, r, a.svc.GetNotifyTemplate)
+}
+
+func (a *API) ListNotifyTemplates(w http.ResponseWriter, r *http.Request) {
+	page, size := parsePage(r)
+	typ := strings.TrimSpace(r.URL.Query().Get("type"))
+	list, total, err := a.svc.ListNotifyTemplates(r.Context(), typ, page, size)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writePage(w, list, total, page, size)
+}
+
+func (a *API) UpdateNotifyTemplate(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var req notifyTemplateReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	t := &NotifyTemplate{ID: id, Code: req.Code, Name: req.Name, Type: req.Type, Channel: req.Channel, Title: req.Title, Content: req.Content, Enabled: tmplEnabled(&req)}
+	out, err := a.svc.UpdateNotifyTemplate(r.Context(), t, operatorFrom(r))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeOK(w, out)
+}
+
+func (a *API) ArchiveNotifyTemplate(w http.ResponseWriter, r *http.Request) {
+	archiveByID(w, r, a.svc.ArchiveNotifyTemplate)
+}
+
+// Notifications: tasks
+func (a *API) ListNotifyTasks(w http.ResponseWriter, r *http.Request) {
+	page, size := parsePage(r)
+	q := r.URL.Query()
+	f := notifyTaskFilter{
+		Type:       strings.TrimSpace(q.Get("type")),
+		Status:     strings.TrimSpace(q.Get("status")),
+		NotifyDate: strings.TrimSpace(q.Get("notify_date")),
+	}
+	f.ParcelID, _ = strconv.ParseInt(q.Get("parcel_id"), 10, 64)
+	list, total, err := a.svc.ListNotifyTasks(r.Context(), f, page, size)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writePage(w, list, total, page, size)
+}
+
+// 手动补发：POST /api/v1/notify/tasks/{id}/resend
+func (a *API) ResendNotifyTask(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	out, err := a.svc.ResendNotifyTask(r.Context(), id, operatorFrom(r))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeOK(w, out)
+}
+
+// 发送结果登记：POST /api/v1/notify/tasks/{id}/result
+type notifyResultReq struct {
+	Status string `json:"status"`
+	Reason string `json:"reason"`
+}
+
+func (a *API) RegisterNotifyResult(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r, "id")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var req notifyResultReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	out, err := a.svc.RegisterNotifyResult(r.Context(), id, req.Status, req.Reason, operatorFrom(r))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeOK(w, out)
+}
+
+// 发送记录分页查询（脱敏手机号）：GET /api/v1/notify/send-records
+func (a *API) ListNotifySendRecords(w http.ResponseWriter, r *http.Request) {
+	page, size := parsePage(r)
+	q := r.URL.Query()
+	var taskID, parcelID int64
+	if v := q.Get("task_id"); v != "" {
+		taskID, _ = strconv.ParseInt(v, 10, 64)
+	}
+	if v := q.Get("parcel_id"); v != "" {
+		parcelID, _ = strconv.ParseInt(v, 10, 64)
+	}
+	list, total, err := a.svc.ListNotifySendRecords(r.Context(), taskID, parcelID, page, size)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writePage(w, list, total, page, size)
+}
+
+// 手动触发超时提醒生成：POST /api/v1/notify/reminders/generate
+type reminderGenReq struct {
+	OverdueHours int `json:"overdue_hours"`
+}
+
+func (a *API) GenerateReminders(w http.ResponseWriter, r *http.Request) {
+	var req reminderGenReq
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+	n, err := a.svc.GenerateReminders(r.Context(), req.OverdueHours, operatorFrom(r))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"generated": n})
+}
+
+// 通知统计：GET /api/v1/stats/notify
+func (a *API) NotifyStats(w http.ResponseWriter, r *http.Request) {
+	out, err := a.svc.NotifyStats(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeOK(w, out)
+}

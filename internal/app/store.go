@@ -42,6 +42,10 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := s.SeedNotifyTemplates(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -163,6 +167,60 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_history_parcel ON parcel_status_history(parcel_id)`,
+		// 通知模板
+		`CREATE TABLE IF NOT EXISTS notify_templates(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			code TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL,
+			type TEXT NOT NULL,
+			channel TEXT NOT NULL DEFAULT 'sms',
+			title TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			archived INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
+		// 通知任务：同一包裹同一通知类型每日唯一（由 UNIQUE 约束保障，防并发重复生成）
+		`CREATE TABLE IF NOT EXISTS notify_tasks(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			parcel_id INTEGER NOT NULL,
+			template_id INTEGER NOT NULL,
+			type TEXT NOT NULL,
+			channel TEXT NOT NULL DEFAULT 'sms',
+			title TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			fail_reason TEXT,
+			retry_count INTEGER NOT NULL DEFAULT 0,
+			notify_date TEXT NOT NULL,
+			sent_at TEXT,
+			operator TEXT,
+			waybill_no TEXT NOT NULL DEFAULT '',
+			recipient_name TEXT NOT NULL DEFAULT '',
+			recipient_phone TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(parcel_id, type, notify_date)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_notify_tasks_status ON notify_tasks(status)`,
+		`CREATE INDEX IF NOT EXISTS idx_notify_tasks_date ON notify_tasks(notify_date)`,
+		`CREATE INDEX IF NOT EXISTS idx_notify_tasks_parcel ON notify_tasks(parcel_id)`,
+		// 发送记录：每次发送尝试一条
+		`CREATE TABLE IF NOT EXISTS notify_send_records(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			task_id INTEGER NOT NULL,
+			parcel_id INTEGER NOT NULL,
+			channel TEXT NOT NULL DEFAULT 'sms',
+			phone TEXT NOT NULL,
+			status TEXT NOT NULL,
+			reason TEXT,
+			attempt INTEGER NOT NULL DEFAULT 1,
+			sent_at TEXT,
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_notify_send_task ON notify_send_records(task_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_notify_send_date ON notify_send_records(date(created_at))`,
 	}
 	for _, q := range stmts {
 		if _, err := s.db.ExecContext(ctx, q); err != nil {
@@ -197,6 +255,40 @@ func (s *Store) SeedCouriers(ctx context.Context) error {
 			`INSERT INTO courier_companies(name,code,contact,phone,archived,created_at,updated_at) VALUES(?,?,?,?,0,?,?)`,
 			c.Name, c.Code, c.Contact, c.Phone, now, now); err != nil {
 			return fmt.Errorf("seed courier %s: %w", c.Code, err)
+		}
+	}
+	return nil
+}
+
+// SeedNotifyTemplates 写入默认通知模板（已存在则跳过）
+func (s *Store) SeedNotifyTemplates(ctx context.Context) error {
+	var n int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notify_templates`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	samples := []NotifyTemplate{
+		{
+			Code: "SMS_FIRST", Name: "入库取件通知", Type: NotifyTypeFirst, Channel: NotifyChannelSMS,
+			Title:   "您的包裹已到站",
+			Content: "【社区驿站】{{recipient_name}}您好，您的包裹（运单号 {{waybill_no}}）已到站，取件码 {{pickup_code}}，请尽快取件。",
+			Enabled: true,
+		},
+		{
+			Code: "SMS_REMINDER", Name: "超时未取提醒", Type: NotifyTypeReminder, Channel: NotifyChannelSMS,
+			Title:   "包裹取件提醒",
+			Content: "【社区驿站】{{recipient_name}}您好，您的包裹（运单号 {{waybill_no}}）已到站多日未取，取件码 {{pickup_code}}，请尽快取件，逾期将退回。",
+			Enabled: true,
+		},
+	}
+	now := nowTS()
+	for _, t := range samples {
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO notify_templates(code,name,type,channel,title,content,enabled,archived,created_at,updated_at) VALUES(?,?,?,?,?,?,1,0,?,?)`,
+			t.Code, t.Name, t.Type, t.Channel, t.Title, t.Content, now, now); err != nil {
+			return fmt.Errorf("seed notify template %s: %w", t.Code, err)
 		}
 	}
 	return nil

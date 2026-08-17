@@ -16,11 +16,26 @@ func NewRouter(api *API, logger *slog.Logger) http.Handler {
 
 	// stats & logs
 	mux.HandleFunc("GET /api/v1/stats/overview", api.StatsOverview)
+	mux.HandleFunc("GET /api/v1/stats/notify", api.NotifyStats)
 	mux.HandleFunc("GET /api/v1/logs", api.ListLogs)
 
 	// pickup
 	mux.HandleFunc("POST /api/v1/pickup", api.Pickup)
 	mux.HandleFunc("GET /api/v1/pickup/records", api.ListPickupRecords)
+
+	// notifications: templates
+	mux.HandleFunc("POST /api/v1/notify/templates", api.CreateNotifyTemplate)
+	mux.HandleFunc("GET /api/v1/notify/templates", api.ListNotifyTemplates)
+	mux.HandleFunc("GET /api/v1/notify/templates/{id}", api.GetNotifyTemplate)
+	mux.HandleFunc("PUT /api/v1/notify/templates/{id}", api.UpdateNotifyTemplate)
+	mux.HandleFunc("DELETE /api/v1/notify/templates/{id}", api.ArchiveNotifyTemplate)
+
+	// notifications: tasks & send records
+	mux.HandleFunc("GET /api/v1/notify/tasks", api.ListNotifyTasks)
+	mux.HandleFunc("POST /api/v1/notify/tasks/{id}/resend", api.ResendNotifyTask)
+	mux.HandleFunc("POST /api/v1/notify/tasks/{id}/result", api.RegisterNotifyResult)
+	mux.HandleFunc("GET /api/v1/notify/send-records", api.ListNotifySendRecords)
+	mux.HandleFunc("POST /api/v1/notify/reminders/generate", api.GenerateReminders)
 
 	// residents
 	mux.HandleFunc("POST /api/v1/residents", api.CreateResident)

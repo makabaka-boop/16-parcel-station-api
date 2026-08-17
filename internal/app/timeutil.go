@@ -7,8 +7,14 @@ import "time"
 //  2. 读取时显式 parse 回 time.Time（UTC），避免依赖驱动隐式转换（modernc 返回 string）。
 const tsLayout = "2006-01-02 15:04:05"
 
+// dateLayout 仅日期部分的格式
+const dateLayout = "2006-01-02"
+
 // nowTS 返回当前 UTC 时间的字符串表示
 func nowTS() string { return time.Now().UTC().Format(tsLayout) }
+
+// todayDate 返回当前 UTC 日期（YYYY-MM-DD）
+func todayDate() string { return time.Now().UTC().Format(dateLayout) }
 
 // formatTS 将 time.Time 格式化为存储字符串
 func formatTS(t time.Time) string {

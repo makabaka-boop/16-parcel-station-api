@@ -1,7 +1,7 @@
 # 社区快递代收流转服务（纯后端 API）
 
 16｜【纯后端API】社区快递代收流转服务
-搭建一套面向小型社区驿站的纯后端接口系统，统一处理包裹入库、货架存放、通知和取件核销，供驿站人员、自助取件柜及物业内部程序调用。服务采用 Go 编写，SQLite 负责持久化，固定监听 8121 端口。围绕住户、快递公司、货架、包裹、取件记录和操作日志设计资源，提供新增、详情、修改、软归档与分页查询接口；包裹列表支持按运单号、手机号后四位、快递公司、货架、入库日期和状态筛选。入库时校验运单号唯一、收件人和手机号格式有效、货架处于启用状态，并生成六位取件码；同一运单不得重复入库。取件时校验取件码和包裹状态，记录实际取件时间、核销终端与操作人，核销成功后释放货架占用，已取件包裹不得再次核销。支持包裹移架、退回快递公司和标记滞留，移架前确认目标货架容量充足，退回必须填写原因。入库、移架、取件和货架容量变化在事务内完成。提供今日入库、待取件、超过三日未取和各快递公司包裹数量统计。普通资源采用软删除，取件和状态历史长期保留，关键操作写入审计日志。统一 JSON 返回、错误码与字段校验信息，包含自动建表、示例快递公司、健康检查、结构化日志及核心测试。代码总量不超过 3000 行。交付独立多阶段 Dockerfile，使用官方跨平台镜像按目标架构编译，支持 linux/arm64 与 linux/amd64；通过 EXPOSE 暴露 8121，SQLite 文件写入可挂载的 /data 目录，并提供 benzhi.Dockerfile、构建脚本及 README 调用示例。
+搭建一套面向小型社区驿站的纯后端接口系统，统一处理包裹入库、货架存放、通知和取件核销，供驿站人员、自助取件柜及物业内部程序调用。服务采用 Go 编写，SQLite 负责持久化，固定监听 8121 端口。围绕住户、快递公司、货架、包裹、取件记录、操作日志和通知管理设计资源，提供新增、详情、修改、软归档与分页查询接口；包裹列表支持按运单号、手机号后四位、快递公司、货架、入库日期和状态筛选。入库时校验运单号唯一、收件人和手机号格式有效、货架处于启用状态，并生成六位取件码；同一运单不得重复入库。取件时校验取件码和包裹状态，记录实际取件时间、核销终端与操作人，核销成功后释放货架占用，已取件包裹不得再次核销。支持包裹移架、退回快递公司和标记滞留，移架前确认目标货架容量充足，退回必须填写原因。入库、移架、取件和货架容量变化在事务内完成。提供今日入库、待取件、超过三日未取和各快递公司包裹数量统计。普通资源采用软删除，取件和状态历史长期保留，关键操作写入审计日志。通知管理模块建立通知模板、通知任务和发送记录模型：包裹入库后自动生成首次通知任务，超过指定时间未取可再次提醒，同一包裹同一通知类型一天只能生成一次任务（由数据库唯一约束保障，防并发重复）；发送结果分为待发送、成功和失败，失败记录原因与重试次数；普通查询脱敏手机号，补发前校验包裹仍处于待取或滞留状态；新增今日发送量、失败量和通知后取件率统计，通知创建、补发及状态变化写入审计日志。统一 JSON 返回、错误码与字段校验信息，包含自动建表、示例快递公司、健康检查、结构化日志及核心测试。交付独立多阶段 Dockerfile，使用官方跨平台镜像按目标架构编译，支持 linux/arm64 与 linux/amd64；通过 EXPOSE 暴露 8121，SQLite 文件写入可挂载的 /data 目录，并提供 benzhi.Dockerfile、构建脚本及 README 调用示例。
 
 ---
 
@@ -13,9 +13,9 @@
 - **数据目录**：SQLite 文件写入 `/data/parcelstation.db`（容器内可挂载卷）
 - **日志**：结构化日志（`log/slog`，JSON 输出到 stdout）
 - **事务**：入库、移架、取件、退回、滞留与货架容量变化均在单事务内完成
-- **软删除**：普通资源（住户/快递公司/货架/包裹）软归档；取件记录与状态历史长期保留
+- **软删除**：普通资源（住户/快递公司/货架/包裹/通知模板）软归档；取件记录、状态历史与发送记录长期保留
 - **审计**：关键操作写入 `operation_logs`
-- **自动建表 + 示例快递公司**：启动时自动建表并写入 8 家示例快递公司
+- **自动建表 + 示例数据**：启动时自动建表并写入 8 家示例快递公司与默认通知模板
 
 ## 二、快速开始（本地）
 
@@ -196,15 +196,70 @@ curl -s 'localhost:8121/api/v1/pickup/records?parcel_id=1&page=1&page_size=20'
 ```bash
 # 今日入库 / 待取件 / 超过三日未取 / 各快递公司包裹数量（及滞留、今日已取、累计退回）
 curl -s localhost:8121/api/v1/stats/overview
+# 通知统计：今日发送量 / 今日失败量 / 通知后取件率（及累计通知包裹数、其中已取件数）
+curl -s localhost:8121/api/v1/stats/notify
 ```
 
 ### 5.7 操作日志 logs（审计）
 
 ```bash
 curl -s 'localhost:8121/api/v1/logs?target_type=parcel&target_id=1&page=1&page_size=50'
+# 也可查询通知任务审计：target_type=notify_task
+curl -s 'localhost:8121/api/v1/logs?target_type=notify_task&target_id=1&page=1&page_size=50'
 ```
 
-### 5.8 健康检查
+### 5.8 通知管理 notify
+
+包裹入库后自动生成首次通知任务；超过指定时间未取可再次提醒。**同一包裹同一通知类型一天只能生成一次任务**（由数据库 `UNIQUE(parcel_id, type, notify_date)` 约束保障，防并发重复）。通知发送结果分为 `pending`(待发送) / `success`(成功) / `failed`(失败)，失败时记录原因与重试次数。普通查询（任务列表、发送记录）对手机号脱敏。手动补发前校验包裹仍处于待取(`stored`)或滞留(`stranded`)状态，已取件(`picked`)和已退回(`returned`)包裹不得继续通知。通知创建、补发及发送结果变化均写入审计日志。
+
+- **通知类型**：`first`(入库首次通知) / `reminder`(超时未取提醒)
+- **发送渠道**：`sms`（短信）
+- **模板占位符**：`{{waybill_no}}` `{{recipient_name}}` `{{pickup_code}}` `{{shelf_code}}`
+
+#### 5.8.1 通知模板 templates
+
+```bash
+# 新增（enabled 可选，默认 true）
+curl -s -X POST localhost:8121/api/v1/notify/templates \
+  -H 'Content-Type: application/json' -H 'X-Operator: alice' \
+  -d '{"code":"SMS_FIRST","name":"入库取件通知","type":"first","channel":"sms","title":"您的包裹已到站","content":"【社区驿站】{{recipient_name}}您好，运单号 {{waybill_no}}，取件码 {{pickup_code}}","enabled":true}'
+# 列表（可按 type 筛选:?type=first|reminder）
+curl -s 'localhost:8121/api/v1/notify/templates?page=1&page_size=20&type=first'
+# 详情 / 修改 / 软归档
+curl -s localhost:8121/api/v1/notify/templates/1
+curl -s -X PUT localhost:8121/api/v1/notify/templates/1 -H 'Content-Type: application/json' -d '{"code":"SMS_FIRST","name":"入库通知","type":"first","content":"...","enabled":true}'
+curl -s -X DELETE localhost:8121/api/v1/notify/templates/1 -H 'X-Operator: alice'
+```
+
+#### 5.8.2 通知任务 tasks（分页查询、手动补发、发送结果登记）
+
+```bash
+# 分页查询（手机号脱敏；支持 parcel_id/type/status/notify_date 筛选）
+curl -s 'localhost:8121/api/v1/notify/tasks?page=1&page_size=20&status=pending'
+curl -s 'localhost:8121/api/v1/notify/tasks?parcel_id=1&type=first'
+
+# 手动补发：将任务重置为待发送（先校验包裹仍处于 stored/stranded，picked/returned 不可补发）
+curl -s -X POST localhost:8121/api/v1/notify/tasks/1/resend -H 'X-Operator: alice'
+
+# 发送结果登记：status=success|failed（failed 必填 reason，失败时 retry_count+1，并写入发送记录）
+curl -s -X POST localhost:8121/api/v1/notify/tasks/1/result \
+  -H 'Content-Type: application/json' -H 'X-Operator: sender' \
+  -d '{"status":"success"}'
+curl -s -X POST localhost:8121/api/v1/notify/tasks/1/result \
+  -H 'Content-Type: application/json' -H 'X-Operator: sender' \
+  -d '{"status":"failed","reason":"运营商限流"}'
+
+# 发送记录（手机号脱敏；可按 task_id / parcel_id 筛选）
+curl -s 'localhost:8121/api/v1/notify/send-records?task_id=1&page=1&page_size=20'
+
+# 手动触发超时提醒生成（overdue_hours 可选，默认 72）
+curl -s -X POST localhost:8121/api/v1/notify/reminders/generate \
+  -H 'Content-Type: application/json' -d '{"overdue_hours":72}'
+```
+
+> 后台定时任务：服务启动后周期执行超时提醒生成（默认每 60 分钟一次、超过 72 小时未取则提醒），可通过环境变量 `REMIND_INTERVAL`（如 `30m`）与 `REMIND_OVERDUE_HOURS` 调整。
+
+### 5.9 健康检查
 
 ```bash
 curl -s localhost:8121/health
@@ -220,6 +275,9 @@ curl -s localhost:8121/health
 - **退回**：必须填写 `reason`
 - **滞留**：仅 `stored` 状态可标记
 - **归档货架**：`used=0` 方可软归档
+- **通知任务每日唯一**：同一包裹同一通知类型一天仅生成一条任务（DB `UNIQUE(parcel_id,type,notify_date)`）
+- **通知补发**：仅 `stored`/`stranded` 包裹可补发；`picked`/`returned` 不可继续通知
+- **发送结果登记**：`failed` 必填 `reason`，失败时 `retry_count+1`
 
 ## 七、构建与测试
 
@@ -243,7 +301,8 @@ go build ./...
 │   ├── timeutil.go               # 时间戳格式化/解析
 │   ├── repo.go                  # 住户/快递/货架/包裹/取件/日志仓储查询
 │   ├── repo_parcel.go            # 包裹写入/状态流转仓储
-│   ├── service.go                # 业务逻辑（校验、事务编排）
+│   ├── repo_notify.go            # 通知模板/任务/发送记录仓储
+│   ├── service.go                # 业务逻辑（校验、事务编排、通知生成）
 │   ├── handler.go                # HTTP 处理器
 │   ├── stats.go                  # 统计概览
 │   ├── health.go                 # 健康检查

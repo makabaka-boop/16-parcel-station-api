@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -229,6 +230,8 @@ func (svc *Service) StoreParcel(ctx context.Context, p *Parcel, operator string)
 		// 6. 审计 + 状态历史
 		_ = logOperation(ctx, tx, "parcel.store", "parcel", p.ID, fmt.Sprintf("waybill=%s shelf=%s code=%s", p.WaybillNo, sh.Code, code), operator)
 		_ = addStatusHistory(ctx, tx, p.ID, "", StatusStored, "inbound", operator)
+		// 7. 自动生成首次通知任务（模板缺失或当日已存在时静默跳过，不影响入库）
+		svc.createFirstNotifyTask(ctx, tx, p, operator)
 		result = p
 		return nil
 	})
@@ -454,6 +457,352 @@ func (svc *Service) ListLogs(ctx context.Context, targetType string, targetID in
 }
 
 // =============================================================================
+// Notifications
+// =============================================================================
+
+// ---- Notify templates ----
+
+func (svc *Service) CreateNotifyTemplate(ctx context.Context, t *NotifyTemplate, operator string) (*NotifyTemplate, error) {
+	if err := validateNotifyTemplate(t); err != nil {
+		return nil, err
+	}
+	if err := createNotifyTemplate(ctx, svc.store.db, t); err != nil {
+		if errIsUniqueViolation(err) {
+			return nil, errf(CodeConflict, "template code already exists: %s", t.Code)
+		}
+		return nil, err
+	}
+	_ = logOperation(ctx, svc.store.db, "notify_template.create", "notify_template", t.ID, fmt.Sprintf("code=%s type=%s", t.Code, t.Type), operator)
+	return t, nil
+}
+
+func (svc *Service) GetNotifyTemplate(ctx context.Context, id int64) (*NotifyTemplate, error) {
+	t, err := getNotifyTemplateByID(ctx, svc.store.db, id)
+	if err != nil {
+		return nil, wrapNotFound(err, "notify_template")
+	}
+	return t, nil
+}
+
+func (svc *Service) UpdateNotifyTemplate(ctx context.Context, t *NotifyTemplate, operator string) (*NotifyTemplate, error) {
+	if err := validateNotifyTemplate(t); err != nil {
+		return nil, err
+	}
+	if err := updateNotifyTemplate(ctx, svc.store.db, t); err != nil {
+		if errIsUniqueViolation(err) {
+			return nil, errf(CodeConflict, "template code already exists: %s", t.Code)
+		}
+		return nil, wrapNotFound(err, "notify_template")
+	}
+	_ = logOperation(ctx, svc.store.db, "notify_template.update", "notify_template", t.ID, "", operator)
+	return t, nil
+}
+
+func (svc *Service) ArchiveNotifyTemplate(ctx context.Context, id int64, operator string) error {
+	if err := archiveNotifyTemplate(ctx, svc.store.db, id); err != nil {
+		return wrapNotFound(err, "notify_template")
+	}
+	_ = logOperation(ctx, svc.store.db, "notify_template.archive", "notify_template", id, "", operator)
+	return nil
+}
+
+func (svc *Service) ListNotifyTemplates(ctx context.Context, typ string, page, pageSize int) ([]*NotifyTemplate, int64, error) {
+	if typ != "" && !validNotifyType(typ) {
+		return nil, 0, errf(CodeInvalidParam, "invalid type: %s", typ)
+	}
+	return listNotifyTemplates(ctx, svc.store.db, typ, page, pageSize)
+}
+
+// ---- Notify tasks: 分页查询（脱敏手机号）----
+
+func (svc *Service) ListNotifyTasks(ctx context.Context, f notifyTaskFilter, page, pageSize int) ([]*NotifyTask, int64, error) {
+	if f.Type != "" && !validNotifyType(f.Type) {
+		return nil, 0, errf(CodeInvalidParam, "invalid type: %s", f.Type)
+	}
+	if f.Status != "" && !validNotifyStatus(f.Status) {
+		return nil, 0, errf(CodeInvalidParam, "invalid status: %s", f.Status)
+	}
+	if f.NotifyDate != "" && !dateRe.MatchString(f.NotifyDate) {
+		return nil, 0, errf(CodeInvalidParam, "notify_date must be YYYY-MM-DD")
+	}
+	list, total, err := listNotifyTasks(ctx, svc.store.db, f, page, pageSize)
+	if err != nil {
+		return nil, 0, err
+	}
+	// 普通查询脱敏手机号
+	for _, t := range list {
+		t.RecipientPhone = maskPhone(t.RecipientPhone)
+	}
+	return list, total, nil
+}
+
+// ---- Notify tasks: 手动补发 ----
+
+// ResendNotifyTask 手动补发：校验包裹仍处于待取或滞留状态，将任务重置为待发送并写审计
+func (svc *Service) ResendNotifyTask(ctx context.Context, taskID int64, operator string) (*NotifyTask, error) {
+	var result *NotifyTask
+	err := svc.store.WithTx(ctx, func(tx DBTX) error {
+		t, err := getNotifyTaskByID(ctx, tx, taskID)
+		if err != nil {
+			return wrapNotFound(err, "notify_task")
+		}
+		p, err := getParcelByID(ctx, tx, t.ParcelID)
+		if err != nil {
+			return wrapNotFound(err, "parcel")
+		}
+		// 已取件和已退回包裹不得继续通知
+		if !canNotifyStatus(p.Status) {
+			return errf(CodeBadTransition, "parcel %s status %s cannot be notified", p.WaybillNo, p.Status)
+		}
+		if err := resendNotifyTask(ctx, tx, taskID); err != nil {
+			return err
+		}
+		_ = logOperation(ctx, tx, "notify.resend", "notify_task", taskID,
+			fmt.Sprintf("parcel=%s waybill=%s type=%s", strconv.FormatInt(p.ID, 10), p.WaybillNo, t.Type), operator)
+		updated, err := getNotifyTaskByID(ctx, tx, taskID)
+		if err == nil {
+			result = updated
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ---- Notify tasks: 发送结果登记 ----
+
+// RegisterNotifyResult 登记发送结果：success/failed，失败需记录原因，失败时 retry_count+1，并写入发送记录与审计
+func (svc *Service) RegisterNotifyResult(ctx context.Context, taskID int64, status, reason, operator string) (*NotifyTask, error) {
+	status = strings.TrimSpace(status)
+	if !validNotifyStatus(status) || status == NotifyStatusPending {
+		return nil, errf(CodeInvalidParam, "status must be success or failed")
+	}
+	if status == NotifyStatusFailed && strings.TrimSpace(reason) == "" {
+		return nil, errf(CodeInvalidParam, "reason is required when failed")
+	}
+	var result *NotifyTask
+	err := svc.store.WithTx(ctx, func(tx DBTX) error {
+		t, err := getNotifyTaskByID(ctx, tx, taskID)
+		if err != nil {
+			return wrapNotFound(err, "notify_task")
+		}
+		if err := updateNotifyTaskResult(ctx, tx, taskID, status, reason); err != nil {
+			return err
+		}
+		// 发送记录：attempt = 已有记录数+1
+		count, err := countNotifySendRecords(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		now := parseTS(nowTS())
+		rec := &NotifySendRecord{
+			TaskID: taskID, ParcelID: t.ParcelID, Channel: t.Channel, Phone: t.RecipientPhone,
+			Status: status, Reason: reason, Attempt: count + 1, SentAt: &now,
+		}
+		if err := insertNotifySendRecord(ctx, tx, rec); err != nil {
+			return err
+		}
+		_ = logOperation(ctx, tx, "notify.result", "notify_task", taskID,
+			fmt.Sprintf("parcel=%s status=%s", strconv.FormatInt(t.ParcelID, 10), status), operator)
+		updated, err := getNotifyTaskByID(ctx, tx, taskID)
+		if err == nil {
+			result = updated
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ---- Notify send records: 分页查询（脱敏手机号）----
+
+func (svc *Service) ListNotifySendRecords(ctx context.Context, taskID, parcelID int64, page, pageSize int) ([]*NotifySendRecord, int64, error) {
+	list, total, err := listNotifySendRecords(ctx, svc.store.db, taskID, parcelID, page, pageSize)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, r := range list {
+		r.Phone = maskPhone(r.Phone)
+	}
+	return list, total, nil
+}
+
+// ---- 自动生成：首次通知 ----
+
+// createFirstNotifyTask 包裹入库后生成首次通知任务（事务内调用）。
+// 模板缺失或当日已存在（UNIQUE 约束）时静默跳过，不影响入库事务。
+func (svc *Service) createFirstNotifyTask(ctx context.Context, tx DBTX, p *Parcel, operator string) {
+	tmpl, err := getEnabledNotifyTemplateByType(ctx, tx, NotifyTypeFirst)
+	if err != nil {
+		// 无可用模板，跳过
+		return
+	}
+	shelfCode := ""
+	if p.ShelfID != nil {
+		if sh, err := getShelfByID(ctx, tx, *p.ShelfID); err == nil {
+			shelfCode = sh.Code
+		}
+	}
+	in := notifyTaskInput{
+		parcelID:       p.ID,
+		templateID:     tmpl.ID,
+		typ:            NotifyTypeFirst,
+		channel:        tmpl.Channel,
+		title:          tmpl.Title,
+		content:        renderNotifyContent(tmpl.Content, p.WaybillNo, p.RecipientName, p.PickupCode, shelfCode),
+		waybillNo:      p.WaybillNo,
+		recipientName:  p.RecipientName,
+		recipientPhone: p.RecipientPhone,
+		operator:       operator,
+	}
+	task, err := insertNotifyTask(ctx, tx, in)
+	if err != nil {
+		// UNIQUE 约束：当日已生成，忽略
+		if errIsUniqueViolation(err) {
+			return
+		}
+		return
+	}
+	_ = task
+	_ = logOperation(ctx, tx, "notify.create", "notify_task", task.ID,
+		fmt.Sprintf("parcel=%s waybill=%s type=first", strconv.FormatInt(p.ID, 10), p.WaybillNo), operator)
+}
+
+// ---- 自动生成：超时提醒 ----
+
+// defaultReminderOverdueHours 超过该小时数未取件则可发起提醒
+const defaultReminderOverdueHours = 72
+
+// GenerateReminders 为超时未取的包裹生成提醒任务（同一包裹同一类型每日唯一由数据库保障）。
+// 返回新生成的任务数。overdueHours<=0 时使用默认值。
+func (svc *Service) GenerateReminders(ctx context.Context, overdueHours int, operator string) (int, error) {
+	if overdueHours <= 0 {
+		overdueHours = defaultReminderOverdueHours
+	}
+	candidates, err := listReminderCandidates(ctx, svc.store.db, overdueHours, 500)
+	if err != nil {
+		return 0, err
+	}
+	if len(candidates) == 0 {
+		return 0, nil
+	}
+	tmpl, err := getEnabledNotifyTemplateByType(ctx, svc.store.db, NotifyTypeReminder)
+	if err != nil {
+		return 0, nil // 无提醒模板，跳过
+	}
+	created := 0
+	for _, c := range candidates {
+		p, err := getParcelByID(ctx, svc.store.db, c.ID)
+		if err != nil || !canNotifyStatus(p.Status) {
+			continue
+		}
+		shelfCode := ""
+		if p.ShelfID != nil {
+			if sh, err := getShelfByID(ctx, svc.store.db, *p.ShelfID); err == nil {
+				shelfCode = sh.Code
+			}
+		}
+		in := notifyTaskInput{
+			parcelID:       c.ID,
+			templateID:     tmpl.ID,
+			typ:            NotifyTypeReminder,
+			channel:        tmpl.Channel,
+			title:          tmpl.Title,
+			content:        renderNotifyContent(tmpl.Content, c.WaybillNo, c.RecipientName, p.PickupCode, shelfCode),
+			waybillNo:      c.WaybillNo,
+			recipientName:  c.RecipientName,
+			recipientPhone: c.RecipientPhone,
+			operator:       operator,
+		}
+		_, err = insertNotifyTask(ctx, svc.store.db, in)
+		if err != nil {
+			if errIsUniqueViolation(err) {
+				continue // 当日已生成，跳过
+			}
+			continue
+		}
+		created++
+		_ = logOperation(ctx, svc.store.db, "notify.create", "notify_task", c.ID,
+			fmt.Sprintf("parcel=%s waybill=%s type=reminder", strconv.FormatInt(c.ID, 10), c.WaybillNo), operator)
+	}
+	return created, nil
+}
+
+// ---- 通知统计 ----
+
+// NotifyStats 通知统计
+type NotifyStats struct {
+	TodaySent        int64   `json:"today_sent"`         // 今日发送量
+	TodayFailed      int64   `json:"today_failed"`       // 今日失败量
+	NotifiedTotal    int64   `json:"notified_total"`     // 累计通知包裹数
+	NotifiedPicked   int64   `json:"notified_picked"`    // 通知后已取件包裹数
+	NotifyPickupRate float64 `json:"notify_pickup_rate"` // 通知后取件率（0~1）
+}
+
+func (svc *Service) NotifyStats(ctx context.Context) (*NotifyStats, error) {
+	s := &NotifyStats{}
+	queries := []struct {
+		dst *int64
+		sql string
+	}{
+		{&s.TodaySent, `SELECT COUNT(*) FROM notify_send_records WHERE date(created_at)=date('now')`},
+		{&s.TodayFailed, `SELECT COUNT(*) FROM notify_send_records WHERE status='failed' AND date(created_at)=date('now')`},
+		{&s.NotifiedTotal, `SELECT COUNT(DISTINCT parcel_id) FROM notify_tasks`},
+		{&s.NotifiedPicked, `SELECT COUNT(DISTINCT t.parcel_id) FROM notify_tasks t JOIN parcels p ON p.id=t.parcel_id WHERE p.status='picked'`},
+	}
+	for _, q := range queries {
+		if err := svc.store.db.QueryRowContext(ctx, q.sql).Scan(q.dst); err != nil {
+			return nil, fmt.Errorf("notify stats: %w", err)
+		}
+	}
+	if s.NotifiedTotal > 0 {
+		s.NotifyPickupRate = float64(s.NotifiedPicked) / float64(s.NotifiedTotal)
+	}
+	return s, nil
+}
+
+// ---- validation helpers ----
+
+func validNotifyType(s string) bool {
+	return s == NotifyTypeFirst || s == NotifyTypeReminder
+}
+
+func validNotifyStatus(s string) bool {
+	switch s {
+	case NotifyStatusPending, NotifyStatusSuccess, NotifyStatusFailed:
+		return true
+	}
+	return false
+}
+
+func validateNotifyTemplate(t *NotifyTemplate) error {
+	t.Code = strings.ToUpper(strings.TrimSpace(t.Code))
+	if t.Code == "" {
+		return errf(CodeInvalidParam, "code is required")
+	}
+	t.Name = strings.TrimSpace(t.Name)
+	if t.Name == "" {
+		return errf(CodeInvalidParam, "name is required")
+	}
+	if !validNotifyType(t.Type) {
+		return errf(CodeInvalidParam, "type must be first or reminder")
+	}
+	t.Channel = strings.TrimSpace(t.Channel)
+	if t.Channel == "" {
+		t.Channel = NotifyChannelSMS
+	}
+	t.Content = strings.TrimSpace(t.Content)
+	if t.Content == "" {
+		return errf(CodeInvalidParam, "content is required")
+	}
+	return nil
+}
+
+// =============================================================================
 // validation helpers
 // =============================================================================
 
@@ -526,20 +875,6 @@ func validStatus(s string) bool {
 	return false
 }
 
-func maskPhone(p string) string {
-	if len(p) < 7 {
-		return p
-	}
-	return p[:3] + "****" + p[len(p)-4:]
-}
-
-func wrapNotFound(err error, kind string) error {
-	if isNoRows(err) {
-		return errf(CodeNotFound, "%s not found", kind)
-	}
-	return err
-}
-
 // pickup code generation
 
 func generatePickupCode() (string, error) {
@@ -568,4 +903,28 @@ func uniquePickupCode(ctx context.Context, db DBTX) (string, error) {
 		}
 	}
 	return generatePickupCode()
+}
+
+func maskPhone(p string) string {
+	if len(p) < 7 {
+		return p
+	}
+	return p[:3] + "****" + p[len(p)-4:]
+}
+
+func wrapNotFound(err error, kind string) error {
+	if isNoRows(err) {
+		return errf(CodeNotFound, "%s not found", kind)
+	}
+	return err
+}
+
+// renderNotifyContent 渲染通知模板占位符
+func renderNotifyContent(tmpl string, waybillNo, recipientName, pickupCode, shelfCode string) string {
+	out := tmpl
+	out = strings.ReplaceAll(out, "{{waybill_no}}", waybillNo)
+	out = strings.ReplaceAll(out, "{{recipient_name}}", recipientName)
+	out = strings.ReplaceAll(out, "{{pickup_code}}", pickupCode)
+	out = strings.ReplaceAll(out, "{{shelf_code}}", shelfCode)
+	return out
 }

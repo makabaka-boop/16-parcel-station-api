@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -377,4 +378,351 @@ func TestResidentCRUD(t *testing.T) {
 		t.Fatalf("after archive total=%d, want 0", total)
 	}
 	_ = list
+}
+
+// =============================================================================
+// 通知管理测试
+// =============================================================================
+
+// TestSeedNotifyTemplates 验证默认通知模板已写入且幂等
+func TestSeedNotifyTemplates(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	var n int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notify_templates`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n < 2 {
+		t.Fatalf("expected >=2 seeded notify templates, got %d", n)
+	}
+	if err := s.SeedNotifyTemplates(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var n2 int64
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notify_templates`).Scan(&n2)
+	if n2 != n {
+		t.Fatalf("seed not idempotent: %d vs %d", n, n2)
+	}
+}
+
+// TestNotifyTemplateCRUD 通知模板维护
+func TestNotifyTemplateCRUD(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	tmpl := &NotifyTemplate{Code: "SMS_TEST", Name: "测试模板", Type: NotifyTypeFirst, Channel: NotifyChannelSMS, Title: "T", Content: "内容 {{waybill_no}}", Enabled: true}
+	created, err := svc.CreateNotifyTemplate(ctx, tmpl, "tester")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if !created.Enabled {
+		t.Fatalf("template should default enabled")
+	}
+	// code 唯一冲突
+	_, err = svc.CreateNotifyTemplate(ctx, &NotifyTemplate{Code: "SMS_TEST", Name: "x", Type: NotifyTypeFirst, Content: "y"}, "tester")
+	if err == nil || asAppError(err).code != CodeConflict {
+		t.Fatalf("expected conflict on dup code, got %v", err)
+	}
+	// 参数校验：type 非法
+	_, err = svc.CreateNotifyTemplate(ctx, &NotifyTemplate{Code: "BAD", Name: "x", Type: "weird", Content: "y"}, "tester")
+	if err == nil || asAppError(err).code != CodeInvalidParam {
+		t.Fatalf("expected invalid type, got %v", err)
+	}
+	// 详情
+	got, _ := svc.GetNotifyTemplate(ctx, created.ID)
+	if got.Code != "SMS_TEST" {
+		t.Fatalf("got code %q", got.Code)
+	}
+	// 修改
+	created.Name = "改名"
+	created.Content = "新内容"
+	upd, _ := svc.UpdateNotifyTemplate(ctx, created, "tester")
+	if upd.Name != "改名" {
+		t.Fatalf("name not updated: %q", upd.Name)
+	}
+	// 列表按 type 筛选
+	list, total, _ := svc.ListNotifyTemplates(ctx, NotifyTypeFirst, 1, 50)
+	if total == 0 || len(list) == 0 {
+		t.Fatalf("expected first templates, got %d/%d", len(list), total)
+	}
+	// 软归档
+	if err := svc.ArchiveNotifyTemplate(ctx, created.ID, "tester"); err != nil {
+		t.Fatalf("archive: %v", err)
+	}
+	// 再归档应返回 not found（已归档，archived=0 命中行数为 0）
+	err = svc.ArchiveNotifyTemplate(ctx, created.ID, "tester")
+	if err == nil || asAppError(err).code != CodeNotFound {
+		t.Fatalf("expected not found on re-archive, got %v", err)
+	}
+}
+
+// TestAutoFirstNotifyOnStore 入库自动生成首次通知任务
+func TestAutoFirstNotifyOnStore(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	shelf := &Shelf{Code: "N-01", Capacity: 5, Enabled: true}
+	svc.CreateShelf(ctx, shelf, "tester")
+	p := &Parcel{WaybillNo: "NF0001", ShelfID: &shelf.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored, err := svc.StoreParcel(ctx, p, "tester")
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	// 应有一条首次通知任务
+	list, total, err := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: stored.ID}, 1, 50)
+	if err != nil {
+		t.Fatalf("list tasks: %v", err)
+	}
+	if total != 1 || len(list) != 1 {
+		t.Fatalf("expected 1 notify task, got %d/%d", len(list), total)
+	}
+	tk := list[0]
+	if tk.Type != NotifyTypeFirst {
+		t.Fatalf("type=%s, want first", tk.Type)
+	}
+	if tk.Status != NotifyStatusPending {
+		t.Fatalf("status=%s, want pending", tk.Status)
+	}
+	if !strings.Contains(tk.Content, "NF0001") {
+		t.Fatalf("content not rendered: %q", tk.Content)
+	}
+	// 普通查询脱敏手机号
+	if !strings.Contains(tk.RecipientPhone, "****") {
+		t.Fatalf("phone not masked: %q", tk.RecipientPhone)
+	}
+	// 审计日志写入
+	_, logTotal, _ := svc.ListLogs(ctx, "notify_task", tk.ID, 1, 50)
+	if logTotal < 1 {
+		t.Fatalf("expected >=1 audit log for notify_task, got %d", logTotal)
+	}
+}
+
+// TestNotifyTaskDailyUniqueness 同一包裹同一类型一天只能生成一次
+func TestNotifyTaskDailyUniqueness(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	shelf := &Shelf{Code: "N-02", Capacity: 5, Enabled: true}
+	svc.CreateShelf(ctx, shelf, "tester")
+	p := &Parcel{WaybillNo: "NF0002", ShelfID: &shelf.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored, _ := svc.StoreParcel(ctx, p, "tester")
+
+	// 直接再插入一条当日同类型任务，应触发 UNIQUE 约束
+	tmpl, _ := getEnabledNotifyTemplateByType(ctx, s.db, NotifyTypeFirst)
+	in := notifyTaskInput{
+		parcelID: stored.ID, templateID: tmpl.ID, typ: NotifyTypeFirst, channel: tmpl.Channel,
+		title: tmpl.Title, content: "dup", waybillNo: stored.WaybillNo,
+		recipientName: stored.RecipientName, recipientPhone: stored.RecipientPhone,
+	}
+	_, err := insertNotifyTask(ctx, s.db, in)
+	if err == nil || !errIsUniqueViolation(err) {
+		t.Fatalf("expected unique violation, got %v", err)
+	}
+	// 仍只有一条
+	_, total, _ := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: stored.ID}, 1, 50)
+	if total != 1 {
+		t.Fatalf("expected 1 task after dup insert, got %d", total)
+	}
+}
+
+// TestResendNotifyTaskStatusCheck 补发前校验包裹状态：已取件/已退回不得补发
+func TestResendNotifyTaskStatusCheck(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	shelf := &Shelf{Code: "N-03", Capacity: 5, Enabled: true}
+	svc.CreateShelf(ctx, shelf, "tester")
+	p := &Parcel{WaybillNo: "NF0003", ShelfID: &shelf.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored, _ := svc.StoreParcel(ctx, p, "tester")
+
+	tasks, _, _ := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: stored.ID}, 1, 50)
+	taskID := tasks[0].ID
+
+	// 取件后补发应失败（已取件不得继续通知）
+	svc.Pickup(ctx, stored.PickupCode, "T-1", "clerk")
+	_, err := svc.ResendNotifyTask(ctx, taskID, "tester")
+	if err == nil || asAppError(err).code != CodeBadTransition {
+		t.Fatalf("expected bad transition for picked parcel, got %v", err)
+	}
+
+	// 另起一个退回包裹
+	shelf2 := &Shelf{Code: "N-04", Capacity: 5, Enabled: true}
+	svc.CreateShelf(ctx, shelf2, "tester")
+	p2 := &Parcel{WaybillNo: "NF0004", ShelfID: &shelf2.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored2, _ := svc.StoreParcel(ctx, p2, "tester")
+	tasks2, _, _ := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: stored2.ID}, 1, 50)
+	svc.ReturnParcel(ctx, stored2.ID, "收件人拒收", "tester")
+	_, err = svc.ResendNotifyTask(ctx, tasks2[0].ID, "tester")
+	if err == nil || asAppError(err).code != CodeBadTransition {
+		t.Fatalf("expected bad transition for returned parcel, got %v", err)
+	}
+}
+
+// TestResendNotifyTaskSuccess 待取/滞留包裹可补发，重置为 pending
+func TestResendNotifyTaskSuccess(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	shelf := &Shelf{Code: "N-05", Capacity: 5, Enabled: true}
+	svc.CreateShelf(ctx, shelf, "tester")
+	p := &Parcel{WaybillNo: "NF0005", ShelfID: &shelf.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored, _ := svc.StoreParcel(ctx, p, "tester")
+
+	tasks, _, _ := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: stored.ID}, 1, 50)
+	taskID := tasks[0].ID
+	// 先登记一次失败
+	svc.RegisterNotifyResult(ctx, taskID, NotifyStatusFailed, "运营商限流", "sender")
+	// 滞留后仍可补发
+	svc.MarkStranded(ctx, stored.ID, "超时", "tester")
+	out, err := svc.ResendNotifyTask(ctx, taskID, "tester")
+	if err != nil {
+		t.Fatalf("resend: %v", err)
+	}
+	if out.Status != NotifyStatusPending {
+		t.Fatalf("status=%s, want pending after resend", out.Status)
+	}
+	if out.FailReason != "" {
+		t.Fatalf("fail_reason should be cleared, got %q", out.FailReason)
+	}
+	// 补发审计日志
+	_, logTotal, _ := svc.ListLogs(ctx, "notify_task", taskID, 1, 50)
+	if logTotal < 2 {
+		t.Fatalf("expected >=2 audit logs (create+resend), got %d", logTotal)
+	}
+}
+
+// TestRegisterNotifyResult 发送结果登记：失败记录原因与重试次数
+func TestRegisterNotifyResult(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	shelf := &Shelf{Code: "N-06", Capacity: 5, Enabled: true}
+	svc.CreateShelf(ctx, shelf, "tester")
+	p := &Parcel{WaybillNo: "NF0006", ShelfID: &shelf.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored, _ := svc.StoreParcel(ctx, p, "tester")
+
+	tasks, _, _ := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: stored.ID}, 1, 50)
+	taskID := tasks[0].ID
+
+	// 失败登记必须填写原因
+	_, err := svc.RegisterNotifyResult(ctx, taskID, NotifyStatusFailed, "", "sender")
+	if err == nil || asAppError(err).code != CodeInvalidParam {
+		t.Fatalf("expected invalid param for empty reason, got %v", err)
+	}
+	// 状态非法
+	_, err = svc.RegisterNotifyResult(ctx, taskID, "weird", "", "sender")
+	if err == nil || asAppError(err).code != CodeInvalidParam {
+		t.Fatalf("expected invalid status, got %v", err)
+	}
+	// pending 不可登记
+	_, err = svc.RegisterNotifyResult(ctx, taskID, NotifyStatusPending, "", "sender")
+	if err == nil || asAppError(err).code != CodeInvalidParam {
+		t.Fatalf("expected invalid (pending), got %v", err)
+	}
+
+	// 第一次失败
+	out, err := svc.RegisterNotifyResult(ctx, taskID, NotifyStatusFailed, "运营商限流", "sender")
+	if err != nil {
+		t.Fatalf("register failed result: %v", err)
+	}
+	if out.Status != NotifyStatusFailed || out.FailReason != "运营商限流" || out.RetryCount != 1 {
+		t.Fatalf("got status=%s reason=%q retry=%d", out.Status, out.FailReason, out.RetryCount)
+	}
+	// 补发重置后再失败，retry_count=2
+	svc.ResendNotifyTask(ctx, taskID, "tester")
+	out, _ = svc.RegisterNotifyResult(ctx, taskID, NotifyStatusFailed, "再次限流", "sender")
+	if out.RetryCount != 2 {
+		t.Fatalf("retry_count=%d, want 2", out.RetryCount)
+	}
+	// 发送记录应有三条，手机号脱敏
+	records, recTotal, _ := svc.ListNotifySendRecords(ctx, taskID, 0, 1, 50)
+	if recTotal != 2 {
+		t.Fatalf("send records=%d, want 2", recTotal)
+	}
+	for _, r := range records {
+		if !strings.Contains(r.Phone, "****") {
+			t.Fatalf("send record phone not masked: %q", r.Phone)
+		}
+	}
+}
+
+// TestGenerateReminders 超时未取生成提醒任务，且每日唯一
+func TestGenerateReminders(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	shelf := &Shelf{Code: "N-07", Capacity: 5, Enabled: true}
+	svc.CreateShelf(ctx, shelf, "tester")
+	p := &Parcel{WaybillNo: "NF0007", ShelfID: &shelf.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored, _ := svc.StoreParcel(ctx, p, "tester")
+
+	// 入库时间为 4 天前，满足 72 小时超时
+	old := time.Now().UTC().Add(-4 * 24 * time.Hour).Format(time.RFC3339)
+	_, _ = s.db.ExecContext(ctx,
+		`UPDATE parcels SET stored_at=? WHERE id=?`, old, stored.ID)
+
+	// 生成提醒
+	n, err := svc.GenerateReminders(ctx, 72, "cron")
+	if err != nil {
+		t.Fatalf("generate reminders: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("generated=%d, want 1", n)
+	}
+	// 应有一条 reminder 任务
+	tasks, total, _ := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: stored.ID, Type: NotifyTypeReminder}, 1, 50)
+	if total != 1 || len(tasks) != 1 {
+		t.Fatalf("expected 1 reminder task, got %d/%d", len(tasks), total)
+	}
+	// 再次生成应被每日唯一约束跳过
+	n2, _ := svc.GenerateReminders(ctx, 72, "cron")
+	if n2 != 0 {
+		t.Fatalf("second generate=%d, want 0 (daily unique)", n2)
+	}
+}
+
+// TestNotifyStats 通知统计
+func TestNotifyStats(t *testing.T) {
+	s := newTestStore(t)
+	svc := NewService(s)
+	ctx := context.Background()
+
+	shelf := &Shelf{Code: "N-08", Capacity: 5, Enabled: true}
+	svc.CreateShelf(ctx, shelf, "tester")
+	p := &Parcel{WaybillNo: "NF0008", ShelfID: &shelf.ID, RecipientName: "测试", RecipientPhone: "13800138000"}
+	stored, _ := svc.StoreParcel(ctx, p, "tester")
+
+	tasks, _, _ := svc.ListNotifyTasks(ctx, notifyTaskFilter{ParcelID: stored.ID}, 1, 50)
+	taskID := tasks[0].ID
+	// 登记一次成功
+	svc.RegisterNotifyResult(ctx, taskID, NotifyStatusSuccess, "", "sender")
+	// 取件
+	svc.Pickup(ctx, stored.PickupCode, "T-1", "clerk")
+
+	stats, err := svc.NotifyStats(ctx)
+	if err != nil {
+		t.Fatalf("notify stats: %v", err)
+	}
+	if stats.TodaySent != 1 {
+		t.Fatalf("today_sent=%d, want 1", stats.TodaySent)
+	}
+	if stats.TodayFailed != 0 {
+		t.Fatalf("today_failed=%d, want 0", stats.TodayFailed)
+	}
+	if stats.NotifiedTotal != 1 {
+		t.Fatalf("notified_total=%d, want 1", stats.NotifiedTotal)
+	}
+	if stats.NotifiedPicked != 1 {
+		t.Fatalf("notified_picked=%d, want 1", stats.NotifiedPicked)
+	}
+	if stats.NotifyPickupRate != 1.0 {
+		t.Fatalf("notify_pickup_rate=%v, want 1.0", stats.NotifyPickupRate)
+	}
 }
