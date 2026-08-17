@@ -1,0 +1,21 @@
+# binary
+/parcelstation
+/bin/
+/dist/
+
+# sqlite data files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+/data/
+
+# test artifacts
+coverage.out
+*.out
+
+# editor
+.vscode/
+.idea/
+*.swp
+.DS_Store
