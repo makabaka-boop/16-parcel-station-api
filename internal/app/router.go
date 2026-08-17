@@ -16,6 +16,7 @@ func NewRouter(api *API, logger *slog.Logger) http.Handler {
 
 	// stats & logs
 	mux.HandleFunc("GET /api/v1/stats/overview", api.StatsOverview)
+	mux.HandleFunc("GET /api/v1/stats/audits", api.StatsAudits)
 	mux.HandleFunc("GET /api/v1/logs", api.ListLogs)
 
 	// pickup
@@ -52,6 +53,18 @@ func NewRouter(api *API, logger *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /api/v1/parcels/{id}/move", api.MoveParcel)
 	mux.HandleFunc("POST /api/v1/parcels/{id}/return", api.ReturnParcel)
 	mux.HandleFunc("POST /api/v1/parcels/{id}/stranded", api.MarkStranded)
+
+	// audits
+	mux.HandleFunc("POST /api/v1/audits", api.CreateAudit)
+	mux.HandleFunc("GET /api/v1/audits", api.ListAudits)
+	mux.HandleFunc("GET /api/v1/audits/{id}", api.GetAudit)
+	mux.HandleFunc("GET /api/v1/audits/{id}/items", api.ListAuditItems)
+	mux.HandleFunc("POST /api/v1/audits/{id}/actual", api.RegisterAuditActual)
+	mux.HandleFunc("POST /api/v1/audits/{id}/submit", api.SubmitAudit)
+	mux.HandleFunc("GET /api/v1/audits/{id}/discrepancies", api.ListAuditDiscrepancies)
+
+	// audit discrepancies
+	mux.HandleFunc("POST /api/v1/audit-discrepancies/{id}/confirm", api.ConfirmAuditDiscrepancy)
 
 	return loggingMiddleware(mux, logger)
 }

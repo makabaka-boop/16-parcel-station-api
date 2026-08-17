@@ -391,7 +391,7 @@ func (svc *Service) MoveParcel(ctx context.Context, id, targetShelfID int64, ope
 		if dst.Used >= dst.Capacity {
 			return errf(CodeShelfFull, "target shelf %s is full (%d/%d)", dst.Code, dst.Used, dst.Capacity)
 		}
-		if err := moveParcelShelf(ctx, tx, p.ID, targetShelfID); err != nil {
+		if err := updateParcelShelf(ctx, tx, p.ID, targetShelfID); err != nil {
 			return err
 		}
 		if err := incShelfUsed(ctx, tx, src.ID, -1); err != nil {

@@ -117,7 +117,8 @@ func insertPickupRecord(ctx context.Context, db DBTX, rec *PickupRecord) error {
 	return nil
 }
 
-func moveParcelShelf(ctx context.Context, db DBTX, id, targetShelfID int64) error {
+// updateParcelShelf 更新包裹所在货架（移架），事务内复用
+func updateParcelShelf(ctx context.Context, db DBTX, id, targetShelfID int64) error {
 	now := nowTS()
 	res, err := db.ExecContext(ctx, `UPDATE parcels SET shelf_id=?,updated_at=? WHERE id=? AND archived=0`, targetShelfID, now, id)
 	if err != nil {

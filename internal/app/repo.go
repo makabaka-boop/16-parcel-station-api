@@ -300,6 +300,11 @@ func getParcelByID(ctx context.Context, db DBTX, id int64) (*Parcel, error) {
 	return scanParcel(db.QueryRowContext(ctx, q, id))
 }
 
+// getParcelForUpdate 事务内按 id 取出包裹（与 getShelfForUpdate 对称，便于行级读取语义）
+func getParcelForUpdate(ctx context.Context, db DBTX, id int64) (*Parcel, error) {
+	return getParcelByID(ctx, db, id)
+}
+
 func getParcelByWaybill(ctx context.Context, db DBTX, waybill string) (*Parcel, error) {
 	q := fmt.Sprintf(`SELECT %s FROM parcels p WHERE p.waybill_no=?`, parcelCols())
 	return scanParcel(db.QueryRowContext(ctx, q, waybill))

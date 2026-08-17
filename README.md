@@ -210,6 +210,77 @@ curl -s 'localhost:8121/api/v1/logs?target_type=parcel&target_id=1&page=1&page_s
 curl -s localhost:8121/health
 ```
 
+### 5.9 库存盘点 inventory（盘点单 / 明细 / 差异 / 统计）
+
+围绕货架包裹实物与系统台账的核对，提供盘点单创建、实物登记、提交识别差异、差异处理与统计共 **9 个接口**。
+
+- **盘点范围 scope**：`single`（单货架，须传 `shelf_id`）/ `all`（全部未归档货架）
+- **盘点单 status**：`draft`（进行中，可登记实物）→ `submitted`（已提交，差异待确认）→ `confirmed`（已确认，差异处理完毕，不得再修改）
+- **三类差异**：`missing`（系统有实物无）/ `extra`（实物有系统无）/ `shelf_mismatch`（货架位置不一致）
+- **差异 status**：`pending`（待处理）/ `resolved`（已处理）
+- **三种确认 action**：`mark_exception`（标记关联包裹滞留）/ `move`（移至目标货架）/ `correct_capacity`（按实物盘点数更正货架 used）
+
+| #  | 方法 | 路径 | 说明 |
+|----|------|------|------|
+| 1  | POST | /api/v1/audits | 创建盘点单（draft），保存货架 used 快照与在架包裹明细快照 |
+| 2  | GET  | /api/v1/audits | 分页查询盘点单，支持 status/scope/shelf_id 筛选 |
+| 3  | GET  | /api/v1/audits/{id} | 盘点单详情 |
+| 4  | GET  | /api/v1/audits/{id}/items | 分页查询盘点明细（系统快照 + 实物登记） |
+| 5  | POST | /api/v1/audits/{id}/actual | 登记盘点实际包裹（仅 draft） |
+| 6  | POST | /api/v1/audits/{id}/submit | 提交盘点单，识别并持久化三类差异（仅 draft） |
+| 7  | GET  | /api/v1/audits/{id}/discrepancies | 分页查询盘点差异，支持 status 筛选 |
+| 8  | POST | /api/v1/audit-discrepancies/{id}/confirm | 确认（处理）盘点差异（仅 submitted 盘点的 pending 差异） |
+| 9  | GET  | /api/v1/stats/audits | 盘点模块统计概览 |
+
+```bash
+# 1) 创建盘点单：single 须传 shelf_id；事务内保存货架 used 快照与在架包裹（stored/stranded）明细快照
+#    同范围已有未结束（draft/submitted）盘点 → 冲突 1003
+curl -s -X POST localhost:8121/api/v1/audits \
+  -H 'Content-Type: application/json' -H 'X-Operator: alice' \
+  -d '{"scope":"single","shelf_id":1}'
+curl -s -X POST localhost:8121/api/v1/audits \
+  -H 'Content-Type: application/json' -d '{"scope":"all"}'
+# 返回示例: {"code":0,"message":"created","data":{"id":1,"code":"AUD2026081700123","scope":"single","status":"draft","shelf_id":1,"parcel_count":3,...}}
+
+# 2) 分页查询盘点单（支持 status/scope/shelf_id 筛选）
+curl -s 'localhost:8121/api/v1/audits?page=1&page_size=20&status=submitted&scope=all'
+# 3) 盘点单详情
+curl -s localhost:8121/api/v1/audits/1
+# 4) 分页查询盘点明细（系统快照 + 实物登记）
+curl -s 'localhost:8121/api/v1/audits/1/items?page=1&page_size=20'
+
+# 5) 登记盘点实际包裹（仅 draft 可登记；命中快照明细则更新实物信息，否则新建「实物有系统无」明细）
+#    actual_shelf_id 必须存在且属于本次盘点范围；waybill_no 6-40 位字母数字与连字符
+curl -s -X POST localhost:8121/api/v1/audits/1/actual \
+  -H 'Content-Type: application/json' -H 'X-Operator: alice' \
+  -d '{"waybill_no":"SF1234567890","actual_shelf_id":1}'
+
+# 6) 提交盘点单：仅 draft 可提交，事务内识别并持久化三类差异（pending），置为 submitted
+curl -s -X POST localhost:8121/api/v1/audits/1/submit -H 'X-Operator: alice'
+# 返回示例: {"code":0,"message":"ok","data":{"status":"submitted","matched_count":2,"missing_count":1,"extra_count":1,"mismatch_count":1,"pending_count":3,...}}
+
+# 7) 分页查询盘点差异（支持 status=pending/resolved 筛选）
+curl -s 'localhost:8121/api/v1/audits/1/discrepancies?page=1&page_size=20&status=pending'
+
+# 8) 确认（处理）盘点差异：仅 submitted 盘点单上的 pending 差异可处理；pending 归零则盘点单置为 confirmed
+#    move：包裹须 stored/stranded，移至 target_shelf_id（事务内更新包裹位置、源 used-1、目标 used+1）
+curl -s -X POST localhost:8121/api/v1/audit-discrepancies/1/confirm \
+  -H 'Content-Type: application/json' -H 'X-Operator: alice' \
+  -d '{"action":"move","target_shelf_id":2,"reason":"移至实物所在货架"}'
+#    mark_exception：将关联包裹由 stored 标记为 stranded（已 stranded 保留，幂等）
+curl -s -X POST localhost:8121/api/v1/audit-discrepancies/1/confirm \
+  -H 'Content-Type: application/json' -d '{"action":"mark_exception","reason":"实物缺失登记异常"}'
+#    correct_capacity：按该货架实物盘点数（去重）精确更正 shelves.used
+curl -s -X POST localhost:8121/api/v1/audit-discrepancies/1/confirm \
+  -H 'Content-Type: application/json' -d '{"action":"correct_capacity","target_shelf_id":1}'
+
+# 9) 盘点模块统计概览
+curl -s localhost:8121/api/v1/stats/audits
+# 返回示例: {"code":0,"message":"ok","data":{"completed_orders":2,"total_items":20,"matched_items":16,"accuracy_rate":0.8,"pending_discrepancies":1}}
+```
+
+盘点模块涉及的错误码：`1001`（scope/缺参/waybill 格式等参数校验）、`1002`（盘点单/货架/包裹/差异/明细不存在）、`1003`（同范围已有未结束盘点、DB 唯一约束冲突）、`1004`（move 目标货架未启用）、`1005`（move 目标货架容量不足、correct_capacity 实物数超 capacity）、`1008`（非 draft 登记/提交、非 submitted 确认差异、已 resolved 差异、包裹状态不可 move/mark_exception 等状态流转非法）。盘点单编码格式为 `AUD<YYYYMMDD><5位随机>`。
+
 ## 六、校验规则小结
 
 - **手机号**：`^1[3-9]\d{9}$`（11 位）
@@ -220,6 +291,14 @@ curl -s localhost:8121/health
 - **退回**：必须填写 `reason`
 - **滞留**：仅 `stored` 状态可标记
 - **归档货架**：`used=0` 方可软归档
+- **盘点 scope**：`single` 须传 `shelf_id`，`all` 遍历全部未归档货架
+- **盘点并发**：同范围已有未结束（`draft`/`submitted`）盘点 → 冲突；DB 唯一索引兜底
+- **盘点登记**：仅 `draft` 可登记实物；`actual_shelf_id` 须存在且属于盘点范围；`waybill_no` 6-40 位
+- **盘点提交**：仅 `draft` 可提交；提交即识别 `missing`/`extra`/`shelf_mismatch` 并持久化（pending）
+- **差异确认**：仅 `submitted` 盘点单的 `pending` 差异可处理；`pending` 归零则盘点单置 `confirmed`
+- **差异 move**：包裹须 `stored`/`stranded`；目标货架须 `enabled && !archived && used<capacity` 且不能与源货架相同（事务内迁架并调整容量）
+- **差异 mark_exception**：将关联包裹 `stored→stranded`（已 `stranded` 保留，幂等）
+- **差异 correct_capacity**：按该货架去重实物盘点数精确更正 `shelves.used`，不得超 `capacity`
 
 ## 七、构建与测试
 
@@ -243,12 +322,16 @@ go build ./...
 │   ├── timeutil.go               # 时间戳格式化/解析
 │   ├── repo.go                  # 住户/快递/货架/包裹/取件/日志仓储查询
 │   ├── repo_parcel.go            # 包裹写入/状态流转仓储
+│   ├── repo_inventory.go         # 盘点单/明细/差异仓储查询
 │   ├── service.go                # 业务逻辑（校验、事务编排）
+│   ├── service_inventory.go      # 盘点业务逻辑（快照、差异识别、差异处理、统计）
 │   ├── handler.go                # HTTP 处理器
+│   ├── handler_inventory.go      # 盘点 HTTP 处理器
 │   ├── stats.go                  # 统计概览
 │   ├── health.go                 # 健康检查
 │   ├── router.go                 # 路由与日志中间件
-│   └── app_test.go               # 核心测试
+│   ├── app_test.go               # 核心测试
+│   └── inventory_api_test.go     # 盘点 HTTP 接口测试
 ├── Dockerfile                    # 生产多阶段镜像
 ├── benzhi.Dockerfile            # 评测镜像（保留 Go 工具链）
 ├── build_benzhi_docker.sh       # 评测构建脚本

@@ -163,6 +163,76 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_history_parcel ON parcel_status_history(parcel_id)`,
+		// ---- 库存盘点模块（迭代二）----
+		`CREATE TABLE IF NOT EXISTS audit_orders(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			code TEXT NOT NULL UNIQUE,
+			scope TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'draft',
+			shelf_id INTEGER,
+			shelf_snapshot TEXT NOT NULL DEFAULT '',
+			parcel_count INTEGER NOT NULL DEFAULT 0,
+			matched_count INTEGER NOT NULL DEFAULT 0,
+			missing_count INTEGER NOT NULL DEFAULT 0,
+			extra_count INTEGER NOT NULL DEFAULT 0,
+			mismatch_count INTEGER NOT NULL DEFAULT 0,
+			resolved_count INTEGER NOT NULL DEFAULT 0,
+			pending_count INTEGER NOT NULL DEFAULT 0,
+			operator TEXT NOT NULL DEFAULT '',
+			submitted_by TEXT NOT NULL DEFAULT '',
+			submitted_at TEXT,
+			confirmed_by TEXT NOT NULL DEFAULT '',
+			confirmed_at TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_status ON audit_orders(status)`,
+		// 同一货架同一时间只能存在一张未结束盘点单（draft/submitted），DB 级防并发创建
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_open_shelf ON audit_orders(shelf_id) WHERE shelf_id IS NOT NULL AND status IN ('draft','submitted')`,
+		// 全部货架范围同一时间只能存在一张未结束盘点单
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_open_all ON audit_orders(scope) WHERE shelf_id IS NULL AND status IN ('draft','submitted')`,
+		// 盘点货架锁：同一货架同时只能被一张未结束盘点单锁定（DB 级防并发）。
+		// 弥补 audit_orders 部分唯一索引无法阻止 all 盘点与覆盖货架的 single 盘点并存：
+		// 创建盘点单事务内对快照包含的每个货架插入锁，shelf_id 唯一冲突即拒绝；
+		// 盘点变 confirmed 时删除该 audit_id 全部锁。现有 audit_orders 索引保留不变。
+		`CREATE TABLE IF NOT EXISTS audit_shelf_locks(
+			audit_id INTEGER NOT NULL,
+			shelf_id INTEGER NOT NULL,
+			created_at TEXT NOT NULL,
+			UNIQUE(shelf_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_locks_audit ON audit_shelf_locks(audit_id)`,
+		`CREATE TABLE IF NOT EXISTS audit_items(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			audit_id INTEGER NOT NULL,
+			parcel_id INTEGER,
+			waybill_no TEXT NOT NULL,
+			snapshot_shelf_id INTEGER,
+			snapshot_shelf_code TEXT NOT NULL DEFAULT '',
+			has_physical INTEGER NOT NULL DEFAULT 0,
+			actual_shelf_id INTEGER,
+			actual_shelf_code TEXT NOT NULL DEFAULT '',
+			discrepancy_type TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_items_audit ON audit_items(audit_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_items_waybill ON audit_items(audit_id, waybill_no)`,
+		`CREATE TABLE IF NOT EXISTS discrepancy_records(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			audit_id INTEGER NOT NULL,
+			audit_item_id INTEGER NOT NULL,
+			parcel_id INTEGER,
+			type TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			action TEXT NOT NULL DEFAULT '',
+			action_detail TEXT NOT NULL DEFAULT '',
+			operator TEXT NOT NULL DEFAULT '',
+			resolved_at TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_disc_audit ON discrepancy_records(audit_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_disc_status ON discrepancy_records(status)`,
 	}
 	for _, q := range stmts {
 		if _, err := s.db.ExecContext(ctx, q); err != nil {
